@@ -5,6 +5,11 @@
 
 class Math {
 public:
+    // Uniform over all 64-bit values, from a CSPRNG. Use for every share and
+    // mask: randInt() never sets bit 63, which would leak the top bit of a
+    // 64-bit secret through x0 = x ^ x1.
+    static int64_t randBits();
+    // Non-negative / bounded values (plaintext test data), also CSPRNG.
     static int64_t randInt();
     static int64_t randInt(int64_t lowest, int64_t highest);
 

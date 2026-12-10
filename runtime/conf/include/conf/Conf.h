@@ -40,6 +40,16 @@ public:
     inline static int IN_PATH_BMT_BUNDLE_SIZE = 64;
     inline static int IN_PATH_BOOTSTRAP_BMT_COUNT = 64;
 
+    // Session keys (BmtKeyProvisioning): every server draws a fresh session
+    // secret at each start and sends it to the switch, encrypted to the
+    // switch's X25519 public key and authenticated with the server's identity
+    // key. There are no built-in keys.
+    inline static std::string SWITCH_PUBLIC_KEY_PATH = "keys/switch_x25519_pub.pem";   // servers
+    inline static std::string SWITCH_PRIVATE_KEY_PATH = "keys/switch_x25519.pem";      // switch
+    // server<r>_identity.key (64 hex digits): server r reads its own, the
+    // switch reads both.
+    inline static std::string IDENTITY_KEY_DIR = "keys";
+
     // Optional FPGA-calibrated virtual timing model. Zero-valued cycle fields
     // are disabled and do not delay execution; estimates can be written to CSV.
     inline static int64_t IN_PATH_HW_CLOCK_HZ = 0;

@@ -3,44 +3,36 @@
 #include "comm/Comm.h"
 
 #include <algorithm>
-#include <array>
+#include <chrono>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
-#include <openssl/rand.h>
 #include <stdexcept>
 
 namespace {
-using Key = std::array<uint8_t, 16>;
+using Key = BmtCrypto::Key;
+using CipherContext = std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)>;
 
-// Simulation keys mirror the placeholder RTL keys. They model two independent
-// server channels; production keys will be provisioned by the future hardware
-// security module and must never be compiled into the application.
-constexpr Key kServer0Key{
-    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
-    0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f
-};
-constexpr Key kServer1Key{
-    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
-    0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f
-};
+std::mutex g_keyMutex;
+std::condition_variable g_keyArrived;
+std::array<std::optional<BmtCrypto::SessionKeys>, 2> g_keys;
 
-const Key &keyForRank(int rank) {
-    if (rank == Comm::SERVER0_RANK) return kServer0Key;
-    if (rank == Comm::SERVER1_RANK) return kServer1Key;
-    throw std::runtime_error("BMT encryption destination is not a server rank.");
+size_t keyIndex(int rank) {
+    if (rank == Comm::SERVER0_RANK) return 0;
+    if (rank == Comm::SERVER1_RANK) return 1;
+    throw std::runtime_error("BMT key rank is not a server rank.");
 }
 
-void writeU32(std::array<uint8_t, 24> &out, size_t offset, uint32_t value) {
-    out[offset] = static_cast<uint8_t>(value >> 24);
-    out[offset + 1] = static_cast<uint8_t>(value >> 16);
-    out[offset + 2] = static_cast<uint8_t>(value >> 8);
-    out[offset + 3] = static_cast<uint8_t>(value);
+void requireSuccess(int result, const char *message) {
+    if (result != 1) throw std::runtime_error(message);
 }
 
 void writeU64(uint8_t *out, uint64_t value) {
-    for (int shift = 56; shift >= 0; shift -= 8) {
-        *out++ = static_cast<uint8_t>(value >> shift);
-    }
+    for (int shift = 56; shift >= 0; shift -= 8) *out++ = static_cast<uint8_t>(value >> shift);
 }
 
 uint64_t readU64(const uint8_t *data) {
@@ -49,129 +41,188 @@ uint64_t readU64(const uint8_t *data) {
     return value;
 }
 
-std::array<uint8_t, 24> makeAad(int destinationRank, int laneId, int tag,
-                                uint32_t entryIndex, size_t payloadWords) {
-    if (payloadWords > UINT32_MAX) throw std::runtime_error("BMT clear payload is too large.");
-    std::array<uint8_t, 24> aad{};
-    writeU32(aad, 0, BmtCrypto::FORMAT_VERSION);
-    writeU32(aad, 4, static_cast<uint32_t>(destinationRank));
-    writeU32(aad, 8, static_cast<uint32_t>(laneId));
-    writeU32(aad, 12, static_cast<uint32_t>(tag));
-    writeU32(aad, 16, entryIndex);
-    writeU32(aad, 20, static_cast<uint32_t>(payloadWords));
-    return aad;
+// ---- AES-128-GCM-SIV MAC (RFC 8452), empty plaintext, zero nonce ----------
+// Built on AES-ECB and POLYVAL so it does not need OpenSSL >= 3.2.
+struct U128 {
+    uint64_t hi = 0, lo = 0;   // big-endian bit order of GHASH
+};
+
+U128 loadBe(const uint8_t *b) {
+    U128 x;
+    for (int i = 0; i < 8; ++i) x.hi = (x.hi << 8) | b[i];
+    for (int i = 8; i < 16; ++i) x.lo = (x.lo << 8) | b[i];
+    return x;
 }
 
-void requireSuccess(int result, const char *message) {
-    if (result != 1) throw std::runtime_error(message);
+U128 loadReversed(const uint8_t *b) {   // ByteReverse, then big-endian
+    uint8_t r[16];
+    for (int i = 0; i < 16; ++i) r[i] = b[15 - i];
+    return loadBe(r);
 }
 
-void authenticatePayload(EVP_CIPHER_CTX *context, const std::vector<int64_t> &payload, bool encrypting) {
-    std::array<uint8_t, 8> encoded{};
-    for (const auto word: payload) {
-        writeU64(encoded.data(), static_cast<uint64_t>(word));
-        int written = 0;
-        const int result = encrypting
-                               ? EVP_EncryptUpdate(context, nullptr, &written, encoded.data(),
-                                                   static_cast<int>(encoded.size()))
-                               : EVP_DecryptUpdate(context, nullptr, &written, encoded.data(),
-                                                   static_cast<int>(encoded.size()));
-        requireSuccess(result, "Unable to authenticate the clear e/f payload.");
+void storeReversed(const U128 &x, uint8_t *out) {
+    for (int i = 0; i < 8; ++i) out[15 - i] = static_cast<uint8_t>(x.hi >> (56 - 8 * i));
+    for (int i = 0; i < 8; ++i) out[7 - i] = static_cast<uint8_t>(x.lo >> (56 - 8 * i));
+}
+
+U128 shiftRightReduce(U128 v) {
+    const bool carry = v.lo & 1;
+    v.lo = (v.lo >> 1) | (v.hi << 63);
+    v.hi >>= 1;
+    if (carry) v.hi ^= 0xE100000000000000ULL;
+    return v;
+}
+
+U128 ghashMul(const U128 &x, const U128 &y) {
+    U128 z, v = y;
+    for (int i = 0; i < 128; ++i) {
+        const uint64_t bit = i < 64 ? (x.hi >> (63 - i)) & 1 : (x.lo >> (127 - i)) & 1;
+        if (bit) {
+            z.hi ^= v.hi;
+            z.lo ^= v.lo;
+        }
+        v = shiftRightReduce(v);
     }
+    return z;
 }
 
-using CipherContext = std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)>;
+void aesBlock(const Key &key, const uint8_t in[16], uint8_t out[16]) {
+    CipherContext ctx(EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free);
+    int n = 0;
+    requireSuccess(ctx && EVP_EncryptInit_ex(ctx.get(), EVP_aes_128_ecb(), nullptr, key.data(), nullptr) &&
+                   EVP_CIPHER_CTX_set_padding(ctx.get(), 0) &&
+                   EVP_EncryptUpdate(ctx.get(), out, &n, in, 16) && n == 16, "AES block failed.");
 }
 
-EncryptedBitwiseBmt BmtCrypto::encrypt(const RawBitwiseBmt &bmt,
-                                       int destinationRank,
-                                       int laneId,
-                                       int tag,
-                                       uint32_t entryIndex,
-                                       const std::vector<int64_t> &clearPayload) {
-    std::array<uint8_t, EncryptedBitwiseBmt::CIPHERTEXT_SIZE> plaintext{};
-    writeU64(plaintext.data(), static_cast<uint64_t>(bmt.a));
-    writeU64(plaintext.data() + 8, static_cast<uint64_t>(bmt.b));
-    writeU64(plaintext.data() + 16, static_cast<uint64_t>(bmt.c));
-    const auto aad = makeAad(destinationRank, laneId, tag, entryIndex, clearPayload.size());
-
-    EncryptedBitwiseBmt result;
-    requireSuccess(RAND_bytes(result.iv.data(), static_cast<int>(result.iv.size())),
-                   "Unable to generate an AES-GCM IV for a BMT share.");
-
-    CipherContext context(EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free);
-    if (!context) throw std::runtime_error("Unable to allocate an AES-GCM encryption context.");
-    requireSuccess(EVP_EncryptInit_ex(context.get(), EVP_aes_128_gcm(), nullptr, nullptr, nullptr),
-                   "Unable to initialize AES-GCM encryption.");
-    requireSuccess(EVP_CIPHER_CTX_ctrl(context.get(), EVP_CTRL_GCM_SET_IVLEN,
-                                       static_cast<int>(result.iv.size()), nullptr),
-                   "Unable to configure the AES-GCM IV length.");
-    const auto &key = keyForRank(destinationRank);
-    requireSuccess(EVP_EncryptInit_ex(context.get(), nullptr, nullptr, key.data(), result.iv.data()),
-                   "Unable to load the AES-GCM BMT key.");
-
-    int written = 0;
-    requireSuccess(EVP_EncryptUpdate(context.get(), nullptr, &written, aad.data(), static_cast<int>(aad.size())),
-                   "Unable to authenticate BMT metadata.");
-    authenticatePayload(context.get(), clearPayload, true);
-    requireSuccess(EVP_EncryptUpdate(context.get(), result.ciphertext.data(), &written,
-                                     plaintext.data(), static_cast<int>(plaintext.size())),
-                   "Unable to encrypt a BMT share.");
-    if (written != static_cast<int>(plaintext.size())) {
-        throw std::runtime_error("AES-GCM returned an unexpected BMT ciphertext length.");
+BmtCrypto::Mac sivMac(const Key &key, const uint8_t *data, size_t size) {
+    // per-nonce keys (nonce = 0^12): H = AES(K, le32(0)||N)[:8] || AES(K, le32(1)||N)[:8], same for the
+    // encryption key with counters 2 and 3
+    uint8_t block[16]{}, out[16]{};
+    std::array<uint8_t, 16> h{};
+    Key enc{};
+    for (uint8_t c = 0; c < 4; ++c) {
+        block[0] = c;
+        aesBlock(key, block, out);
+        uint8_t *dst = c < 2 ? h.data() + 8 * c : enc.data() + 8 * (c - 2);
+        std::copy(out, out + 8, dst);
     }
-    int finalBytes = 0;
-    requireSuccess(EVP_EncryptFinal_ex(context.get(), result.ciphertext.data() + written, &finalBytes),
-                   "Unable to finalize BMT encryption.");
-    requireSuccess(EVP_CIPHER_CTX_ctrl(context.get(), EVP_CTRL_GCM_GET_TAG,
-                                       static_cast<int>(result.authenticationTag.size()),
-                                       result.authenticationTag.data()),
-                   "Unable to obtain the BMT authentication tag.");
-    return result;
-}
-
-RawBitwiseBmt BmtCrypto::decrypt(const EncryptedBitwiseBmt &encrypted,
-                                 int destinationRank,
-                                 int laneId,
-                                 int tag,
-                                 uint32_t entryIndex,
-                                 const std::vector<int64_t> &clearPayload) {
-    const auto aad = makeAad(destinationRank, laneId, tag, entryIndex, clearPayload.size());
-    std::array<uint8_t, EncryptedBitwiseBmt::CIPHERTEXT_SIZE> plaintext{};
-
-    CipherContext context(EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free);
-    if (!context) throw std::runtime_error("Unable to allocate an AES-GCM decryption context.");
-    requireSuccess(EVP_DecryptInit_ex(context.get(), EVP_aes_128_gcm(), nullptr, nullptr, nullptr),
-                   "Unable to initialize AES-GCM decryption.");
-    requireSuccess(EVP_CIPHER_CTX_ctrl(context.get(), EVP_CTRL_GCM_SET_IVLEN,
-                                       static_cast<int>(encrypted.iv.size()), nullptr),
-                   "Unable to configure the AES-GCM IV length.");
-    const auto &key = keyForRank(destinationRank);
-    requireSuccess(EVP_DecryptInit_ex(context.get(), nullptr, nullptr, key.data(), encrypted.iv.data()),
-                   "Unable to load the AES-GCM BMT key.");
-
-    int written = 0;
-    requireSuccess(EVP_DecryptUpdate(context.get(), nullptr, &written, aad.data(), static_cast<int>(aad.size())),
-                   "Unable to authenticate BMT metadata.");
-    authenticatePayload(context.get(), clearPayload, false);
-    requireSuccess(EVP_DecryptUpdate(context.get(), plaintext.data(), &written,
-                                     encrypted.ciphertext.data(),
-                                     static_cast<int>(encrypted.ciphertext.size())),
-                   "Unable to decrypt a BMT share.");
-    requireSuccess(EVP_CIPHER_CTX_ctrl(context.get(), EVP_CTRL_GCM_SET_TAG,
-                                       static_cast<int>(encrypted.authenticationTag.size()),
-                                       const_cast<uint8_t *>(encrypted.authenticationTag.data())),
-                   "Unable to configure the expected BMT authentication tag.");
-    int finalBytes = 0;
-    if (EVP_DecryptFinal_ex(context.get(), plaintext.data() + written, &finalBytes) != 1) {
-        throw std::runtime_error("BMT AES-GCM authentication failed.");
-    }
-
-    return RawBitwiseBmt{
-        static_cast<int64_t>(readU64(plaintext.data())),
-        static_cast<int64_t>(readU64(plaintext.data() + 8)),
-        static_cast<int64_t>(readU64(plaintext.data() + 16))
+    // POLYVAL(H, X) = ByteReverse(GHASH(mulX_GHASH(ByteReverse(H)), ByteReverse(X_i)))
+    const U128 hg = shiftRightReduce(loadReversed(h.data()));
+    U128 acc;
+    auto absorb = [&](const uint8_t *blk) {
+        const U128 x = loadReversed(blk);
+        acc.hi ^= x.hi;
+        acc.lo ^= x.lo;
+        acc = ghashMul(acc, hg);
     };
+    size_t i = 0;
+    for (; i + 16 <= size; i += 16) absorb(data + i);
+    if (i < size) {
+        uint8_t last[16]{};
+        std::copy(data + i, data + size, last);
+        absorb(last);
+    }
+    uint8_t lengths[16]{};
+    const uint64_t bits = static_cast<uint64_t>(size) * 8;
+    for (int k = 0; k < 8; ++k) lengths[k] = static_cast<uint8_t>(bits >> (8 * k));   // le64(AAD bits), le64(0)
+    absorb(lengths);
+    uint8_t sBlock[16];
+    storeReversed(acc, sBlock);
+    sBlock[15] &= 0x7f;   // XOR with the zero nonce is a no-op
+    BmtCrypto::Mac tag{};
+    aesBlock(enc, sBlock, tag.data());
+    OPENSSL_cleanse(enc.data(), enc.size());
+    return tag;
+}
+}
+
+bool EncryptedBitwiseBmt::isPadding() const {
+    auto zero = [](const auto &a) { return std::all_of(a.begin(), a.end(), [](uint8_t b) { return b == 0; }); };
+    return zero(iv) && zero(ciphertext) && zero(authenticationTag);
+}
+
+void BmtCrypto::setKeys(int rank, const SessionKeys &keys) {
+    {
+        std::lock_guard<std::mutex> lock(g_keyMutex);
+        g_keys[keyIndex(rank)] = keys;
+    }
+    g_keyArrived.notify_all();
+}
+
+bool BmtCrypto::hasKeys(int rank) {
+    std::lock_guard<std::mutex> lock(g_keyMutex);
+    return g_keys[keyIndex(rank)].has_value();
+}
+
+void BmtCrypto::clearKeys() {
+    std::lock_guard<std::mutex> lock(g_keyMutex);
+    for (auto &k: g_keys) {
+        if (k) OPENSSL_cleanse(&*k, sizeof(*k));
+        k.reset();
+    }
+}
+
+BmtCrypto::SessionKeys BmtCrypto::keysFor(int rank) {
+    const size_t i = keyIndex(rank);
+    std::unique_lock<std::mutex> lock(g_keyMutex);
+    if (!g_keyArrived.wait_for(lock, std::chrono::milliseconds(KEY_WAIT_MS),
+                               [i] { return g_keys[i].has_value(); })) {
+        throw std::runtime_error("No session keys for server " + std::to_string(rank) +
+                                 " (key message not received).");
+    }
+    return *g_keys[i];
+}
+
+EncryptedBitwiseBmt BmtCrypto::sealShare(const Key &key, const std::array<uint8_t, 12> &iv,
+                                         const RawBitwiseBmt &share) {
+    std::array<uint8_t, EncryptedBitwiseBmt::CIPHERTEXT_SIZE> plaintext{};
+    writeU64(plaintext.data(), static_cast<uint64_t>(share.a));
+    writeU64(plaintext.data() + 8, static_cast<uint64_t>(share.b));
+    writeU64(plaintext.data() + 16, static_cast<uint64_t>(share.c));
+
+    EncryptedBitwiseBmt out;
+    out.iv = iv;
+    CipherContext ctx(EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free);
+    int n = 0, fin = 0;
+    requireSuccess(ctx && EVP_EncryptInit_ex(ctx.get(), EVP_aes_128_gcm(), nullptr, key.data(), iv.data()),
+                   "AES-GCM init failed for a BMT share.");
+    requireSuccess(EVP_EncryptUpdate(ctx.get(), out.ciphertext.data(), &n, plaintext.data(),
+                                     static_cast<int>(plaintext.size())), "AES-GCM failed for a BMT share.");
+    requireSuccess(EVP_EncryptFinal_ex(ctx.get(), out.ciphertext.data() + n, &fin) &&
+                   n + fin == static_cast<int>(plaintext.size()), "AES-GCM final failed for a BMT share.");
+    requireSuccess(EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_GET_TAG, static_cast<int>(out.authenticationTag.size()),
+                                       out.authenticationTag.data()), "AES-GCM tag failed for a BMT share.");
+    OPENSSL_cleanse(plaintext.data(), plaintext.size());
+    return out;
+}
+
+RawBitwiseBmt BmtCrypto::openShare(const Key &key, const EncryptedBitwiseBmt &entry) {
+    std::array<uint8_t, EncryptedBitwiseBmt::CIPHERTEXT_SIZE> plaintext{};
+    CipherContext ctx(EVP_CIPHER_CTX_new(), EVP_CIPHER_CTX_free);
+    int n = 0, fin = 0;
+    requireSuccess(ctx && EVP_DecryptInit_ex(ctx.get(), EVP_aes_128_gcm(), nullptr, key.data(), entry.iv.data()),
+                   "AES-GCM init failed for a BMT share.");
+    requireSuccess(EVP_DecryptUpdate(ctx.get(), plaintext.data(), &n, entry.ciphertext.data(),
+                                     static_cast<int>(entry.ciphertext.size())), "AES-GCM failed for a BMT share.");
+    requireSuccess(EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_TAG, static_cast<int>(entry.authenticationTag.size()),
+                                       const_cast<uint8_t *>(entry.authenticationTag.data())),
+                   "AES-GCM tag setup failed for a BMT share.");
+    if (EVP_DecryptFinal_ex(ctx.get(), plaintext.data() + n, &fin) != 1) {
+        throw std::runtime_error("BMT share fails AES-GCM authentication.");
+    }
+    RawBitwiseBmt share{static_cast<int64_t>(readU64(plaintext.data())),
+                        static_cast<int64_t>(readU64(plaintext.data() + 8)),
+                        static_cast<int64_t>(readU64(plaintext.data() + 16))};
+    OPENSSL_cleanse(plaintext.data(), plaintext.size());
+    return share;
+}
+
+BmtCrypto::Mac BmtCrypto::mac(const Key &key, const uint8_t *data, size_t size) {
+    return sivMac(key, data, size);
+}
+
+bool BmtCrypto::macEquals(const Mac &a, const Mac &b) {
+    return CRYPTO_memcmp(a.data(), b.data(), a.size()) == 0;
 }
 
 std::vector<uint8_t> BmtCrypto::serialize(const std::vector<EncryptedBitwiseBmt> &entries) {

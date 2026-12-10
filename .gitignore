@@ -137,3 +137,6 @@ secrecy/
 __pycache__/
 rtl/u55c/host/pilotctl
 rtl/u55c/host/rawio
+# switch X25519 key pairs (generated per deployment, never committed)
+keys/
+*.pem

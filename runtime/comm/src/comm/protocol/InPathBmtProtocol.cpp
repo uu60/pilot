@@ -5,7 +5,27 @@
 #include "conf/Conf.h"
 #include "intermediate/IntermediateDataSupport.h"
 
+#include <map>
+#include <mutex>
 #include <stdexcept>
+#include <string>
+
+namespace {
+std::mutex g_roundMutex;
+std::map<int, uint64_t> g_sendRound;      // lane -> last round sent
+std::map<int, uint64_t> g_receiveRound;   // lane -> last round received
+
+uint64_t nextRound(std::map<int, uint64_t> &rounds, int lane) {
+    std::lock_guard<std::mutex> lock(g_roundMutex);
+    return ++rounds[lane];
+}
+
+int peerOf(int rank) {
+    if (rank == Comm::SERVER0_RANK) return Comm::SERVER1_RANK;
+    if (rank == Comm::SERVER1_RANK) return Comm::SERVER0_RANK;
+    throw std::runtime_error("In-path BMT traffic needs a server rank.");
+}
+}
 
 bool InPathBmtProtocol::enabled() {
     return Conf::ENABLE_IN_PATH_BMT_SWITCH;
@@ -15,47 +35,83 @@ bool InPathBmtProtocol::shouldRouteServerTraffic() {
     return enabled() && Comm::isServerRank(Comm::rank());
 }
 
-std::vector<int64_t> InPathBmtProtocol::makeRequest(int tag, int bmtRequestCount,
-                                                    const std::vector<int64_t> &payload) {
+InPathBmtProtocol::ExpectedEnvelope InPathBmtProtocol::expected(int laneId, uint64_t round) {
+    return ExpectedEnvelope{laneId, round, Comm::inPathTag(laneId, round)};
+}
+
+InPathBmtProtocol::OutgoingRequest InPathBmtProtocol::buildRequest(int selfRank, int laneId, uint64_t round,
+                                                                   int bmtRequestCount,
+                                                                   const std::vector<int64_t> &payload) {
+    const int peer = peerOf(selfRank);
     PilotPacketRequest packet;
-    packet.tag = tag;
-    packet.laneId = IntermediateDataSupport::currentLane();
+    packet.laneId = laneId;
+    packet.round = round;
     packet.bmtRequestCount = bmtRequestCount;
     packet.payload = payload;
-    return PilotPacket::encodeRequest(packet);
+
+    OutgoingRequest out;
+    out.transportTag = Comm::inPathTag(laneId, round);
+    out.words = PilotPacket::encodeRequest(packet);
+    PilotPacket::setMac(out.words, PilotPacket::computeMac(BmtCrypto::keysFor(selfRank).req,
+                                                           PilotPacket::DIR_REQUEST, selfRank, selfRank, peer,
+                                                           out.transportTag, out.words));
+    return out;
 }
 
-PilotPacketRequest InPathBmtProtocol::decodeRequest(const std::vector<int64_t> &request) {
-    return PilotPacket::decodeRequest(request);
-}
-
-std::vector<int64_t> InPathBmtProtocol::makeEnvelope(
-        int srcRank, int dstRank, int tag, int laneId,
-        const std::vector<int64_t> &payload,
-        const std::vector<EncryptedBitwiseBmt> &trailer) {
-    PilotPacketEnvelope packet;
-    packet.srcRank = srcRank;
-    packet.dstRank = dstRank;
-    packet.tag = tag;
-    packet.laneId = laneId;
-    packet.payload = payload;
-    packet.encryptedTrailer = trailer;
-    return PilotPacket::encodeEnvelope(packet);
-}
-
-std::vector<int64_t> InPathBmtProtocol::unpackPayload(const std::vector<int64_t> &envelope) {
-    auto packet = PilotPacket::decodeEnvelope(envelope);
-    if (packet.dstRank != Comm::rank()) {
-        throw std::runtime_error("Encrypted pilot envelope was delivered to the wrong server.");
+InPathBmtProtocol::OpenedEnvelope InPathBmtProtocol::checkEnvelope(int selfRank, const std::vector<int64_t> &words,
+                                                                   const ExpectedEnvelope &expected) {
+    const int peer = peerOf(selfRank);
+    const auto keys = BmtCrypto::keysFor(selfRank);
+    auto packet = PilotPacket::decodeEnvelope(words);
+    const auto mac = PilotPacket::computeMac(keys.rsp, PilotPacket::DIR_ENVELOPE, selfRank, peer, selfRank,
+                                             expected.transportTag, words);
+    if (!BmtCrypto::macEquals(mac, packet.mac)) {
+        throw std::runtime_error("In-path envelope fails authentication (lane " + std::to_string(expected.laneId) +
+                                 ", round " + std::to_string(expected.round) + ").");
     }
-    if (!packet.encryptedTrailer.empty()) {
-        std::vector<RawBitwiseBmt> trailer;
-        trailer.reserve(packet.encryptedTrailer.size());
-        for (uint32_t i = 0; i < packet.encryptedTrailer.size(); ++i) {
-            trailer.push_back(BmtCrypto::decrypt(packet.encryptedTrailer[i], packet.dstRank,
-                                                 packet.laneId, packet.tag, i, packet.payload));
-        }
-        IntermediateDataSupport::offerRawBitwiseBmts(packet.laneId, trailer);
+    if (packet.srcRank != peer || packet.dstRank != selfRank) {
+        throw std::runtime_error("In-path envelope names the wrong servers.");
     }
-    return packet.payload;
+    if (packet.laneId != expected.laneId || packet.round != expected.round) {
+        // An authentic envelope of another lane or round: a replay or a
+        // misdelivery. Its shares must not be used here.
+        throw std::runtime_error("In-path envelope is for lane " + std::to_string(packet.laneId) + " round " +
+                                 std::to_string(packet.round) + ", expected lane " +
+                                 std::to_string(expected.laneId) + " round " + std::to_string(expected.round) +
+                                 " (replayed or misdelivered).");
+    }
+    OpenedEnvelope out;
+    out.shares.reserve(packet.encryptedTrailer.size());
+    for (const auto &entry: packet.encryptedTrailer) {
+        if (entry.isPadding()) continue;
+        out.shares.push_back(BmtCrypto::openShare(keys.bmt, entry));
+    }
+    out.payload = std::move(packet.payload);
+    return out;
+}
+
+InPathBmtProtocol::OutgoingRequest InPathBmtProtocol::makeRequest(const std::vector<int64_t> &payload) {
+    const int lane = IntermediateDataSupport::currentLane();
+    const uint64_t round = nextRound(g_sendRound, lane);
+    return buildRequest(Comm::rank(), lane, round, IntermediateDataSupport::consumeBitwiseBmtRequestCount(), payload);
+}
+
+InPathBmtProtocol::ExpectedEnvelope InPathBmtProtocol::expectEnvelope() {
+    const int lane = IntermediateDataSupport::currentLane();
+    return expected(lane, nextRound(g_receiveRound, lane));
+}
+
+std::vector<int64_t> InPathBmtProtocol::openEnvelope(const std::vector<int64_t> &words,
+                                                     const ExpectedEnvelope &expected) {
+    auto opened = checkEnvelope(Comm::rank(), words, expected);
+    if (!opened.shares.empty()) {
+        IntermediateDataSupport::offerRawBitwiseBmts(expected.laneId, opened.shares);
+    }
+    return std::move(opened.payload);
+}
+
+void InPathBmtProtocol::resetRounds() {
+    std::lock_guard<std::mutex> lock(g_roundMutex);
+    g_sendRound.clear();
+    g_receiveRound.clear();
 }

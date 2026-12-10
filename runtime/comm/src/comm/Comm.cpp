@@ -10,6 +10,7 @@
 #include "comm/TcpComm.h"
 #include "comm/item/FutureRequestWrapper.h"
 #include "comm/protocol/InPathBmtProtocol.h"
+#include "comm/security/BmtKeyProvisioning.h"
 #include "conf/Conf.h"
 #include "intermediate/IntermediateDataSupport.h"
 #include "parallel/LaneThreadPool.h"
@@ -43,6 +44,13 @@ if (Conf::ENABLE_CLASS_WISE_TIMING) { \
 _totalTime += currentTimeMillis() - start; \
 }
 
+int Comm::inPathTag(int lane, uint64_t round) {
+    if (lane < 0 || lane >= (0x3ff00000 - TAG_SWITCH_LANE_BASE) / IN_PATH_ROUND_WINDOW) {
+        throw std::runtime_error("In-path lane id out of range.");
+    }
+    return TAG_SWITCH_LANE_BASE + lane * IN_PATH_ROUND_WINDOW + static_cast<int>(round % IN_PATH_ROUND_WINDOW);
+}
+
 int Comm::rank() {
     return impl->rank_();
 }
@@ -65,6 +73,12 @@ void Comm::init(int argc, char **argv) {
         throw std::runtime_error("Pilot only supports MPI, TCP, or L2 communication.");
     }
     impl->init_(argc, argv);
+}
+
+void Comm::sendToSwitch(const std::vector<int64_t> &words) {
+    const int tag = Conf::COMM_TYPE == Conf::MPI ? BmtKeyProvisioning::MPI_KEY_TAG
+                                                 : BmtKeyProvisioning::KEY_TAG;
+    impl->send_(words, 64, Conf::IN_PATH_SWITCH_RANK, tag);
 }
 
 void Comm::finalize() {
@@ -136,11 +150,8 @@ void Comm::serverReceive(std::vector<int64_t> &source, int width) {
 
 void Comm::serverSendImpl_(const int64_t &source, int width, int tag) {
     if (InPathBmtProtocol::shouldRouteServerTraffic()) {
-        const int physicalTag = inPathPhysicalTag();
-        std::vector<int64_t> payload{source};
-        auto request = InPathBmtProtocol::makeRequest(
-            tag, IntermediateDataSupport::consumeBitwiseBmtRequestCount(), payload);
-        MEASURE_EXECUTION_TIME(send(request, 64, Conf::IN_PATH_SWITCH_RANK, physicalTag));
+        auto request = InPathBmtProtocol::makeRequest(std::vector<int64_t>{source});
+        MEASURE_EXECUTION_TIME(send(request.words, 64, Conf::IN_PATH_SWITCH_RANK, request.transportTag));
         return;
     }
     try {
@@ -150,10 +161,8 @@ void Comm::serverSendImpl_(const int64_t &source, int width, int tag) {
 
 void Comm::serverSendImpl_(const std::vector<int64_t> &source, int width, int tag) {
     if (InPathBmtProtocol::shouldRouteServerTraffic()) {
-        const int physicalTag = inPathPhysicalTag();
-        auto request = InPathBmtProtocol::makeRequest(
-            tag, IntermediateDataSupport::consumeBitwiseBmtRequestCount(), source);
-        MEASURE_EXECUTION_TIME(send(request, 64, Conf::IN_PATH_SWITCH_RANK, physicalTag));
+        auto request = InPathBmtProtocol::makeRequest(source);
+        MEASURE_EXECUTION_TIME(send(request.words, 64, Conf::IN_PATH_SWITCH_RANK, request.transportTag));
         return;
     }
     try {
@@ -169,10 +178,10 @@ void Comm::serverSendImpl_(const std::string &source, int tag) {
 
 void Comm::serverReceiveImpl_(int64_t &source, int width, int tag) {
     if (InPathBmtProtocol::shouldRouteServerTraffic()) {
-        const int physicalTag = inPathPhysicalTag();
+        const auto expected = InPathBmtProtocol::expectEnvelope();
         std::vector<int64_t> envelope;
-        MEASURE_EXECUTION_TIME(receive(envelope, 64, Conf::IN_PATH_SWITCH_RANK, physicalTag));
-        auto payload = InPathBmtProtocol::unpackPayload(envelope);
+        MEASURE_EXECUTION_TIME(receive(envelope, 64, Conf::IN_PATH_SWITCH_RANK, expected.transportTag));
+        auto payload = InPathBmtProtocol::openEnvelope(envelope, expected);
         if (payload.empty()) {
             throw std::runtime_error("Missing scalar payload in in-path switch envelope.");
         }
@@ -186,10 +195,10 @@ void Comm::serverReceiveImpl_(int64_t &source, int width, int tag) {
 
 void Comm::serverReceiveImpl_(std::vector<int64_t> &source, int width, int tag) {
     if (InPathBmtProtocol::shouldRouteServerTraffic()) {
-        const int physicalTag = inPathPhysicalTag();
+        const auto expected = InPathBmtProtocol::expectEnvelope();
         std::vector<int64_t> envelope;
-        MEASURE_EXECUTION_TIME(receive(envelope, 64, Conf::IN_PATH_SWITCH_RANK, physicalTag));
-        source = InPathBmtProtocol::unpackPayload(envelope);
+        MEASURE_EXECUTION_TIME(receive(envelope, 64, Conf::IN_PATH_SWITCH_RANK, expected.transportTag));
+        source = InPathBmtProtocol::openEnvelope(envelope, expected);
         return;
     }
     try {
@@ -329,11 +338,8 @@ AbstractRequest *Comm::serverReceiveAsync(std::vector<int64_t> &target, int coun
 
 AbstractRequest *Comm::serverSendAsyncImpl_(const int64_t &source, int width, int tag) {
     if (InPathBmtProtocol::shouldRouteServerTraffic()) {
-        const int physicalTag = inPathPhysicalTag();
-        std::vector<int64_t> payload{source};
-        auto request = InPathBmtProtocol::makeRequest(
-            tag, IntermediateDataSupport::consumeBitwiseBmtRequestCount(), payload);
-        return sendAsync(request, 64, Conf::IN_PATH_SWITCH_RANK, physicalTag);
+        auto request = InPathBmtProtocol::makeRequest(std::vector<int64_t>{source});
+        return sendAsync(request.words, 64, Conf::IN_PATH_SWITCH_RANK, request.transportTag);
     }
     try {
         return sendAsync(source, width, serverPeerRank(), tag);
@@ -344,10 +350,8 @@ AbstractRequest *Comm::serverSendAsyncImpl_(const int64_t &source, int width, in
 
 AbstractRequest *Comm::serverSendAsyncImpl_(const std::vector<int64_t> &source, int width, int tag) {
     if (InPathBmtProtocol::shouldRouteServerTraffic()) {
-        const int physicalTag = inPathPhysicalTag();
-        auto request = InPathBmtProtocol::makeRequest(
-            tag, IntermediateDataSupport::consumeBitwiseBmtRequestCount(), source);
-        return sendAsync(request, 64, Conf::IN_PATH_SWITCH_RANK, physicalTag);
+        auto request = InPathBmtProtocol::makeRequest(source);
+        return sendAsync(request.words, 64, Conf::IN_PATH_SWITCH_RANK, request.transportTag);
     }
     try {
         return sendAsync(source, width, serverPeerRank(), tag);
@@ -366,11 +370,11 @@ AbstractRequest *Comm::serverSendAsyncImpl_(const std::string &source, int tag) 
 
 AbstractRequest *Comm::serverReceiveAsyncImpl_(int64_t &target, int width, int tag) {
     if (InPathBmtProtocol::shouldRouteServerTraffic()) {
-        const int physicalTag = inPathPhysicalTag();
-        return new FutureRequestWrapper(std::async(std::launch::async, [&target, physicalTag]() {
+        const auto expected = InPathBmtProtocol::expectEnvelope();
+        return new FutureRequestWrapper(std::async(std::launch::async, [&target, expected]() {
             std::vector<int64_t> envelope;
-            receive(envelope, 64, Conf::IN_PATH_SWITCH_RANK, physicalTag);
-            auto payload = InPathBmtProtocol::unpackPayload(envelope);
+            receive(envelope, 64, Conf::IN_PATH_SWITCH_RANK, expected.transportTag);
+            auto payload = InPathBmtProtocol::openEnvelope(envelope, expected);
             if (payload.empty()) {
                 throw std::runtime_error("Missing scalar payload in in-path switch envelope.");
             }
@@ -386,11 +390,11 @@ AbstractRequest *Comm::serverReceiveAsyncImpl_(int64_t &target, int width, int t
 
 AbstractRequest *Comm::serverReceiveAsyncImpl_(std::vector<int64_t> &target, int count, int width, int tag) {
     if (InPathBmtProtocol::shouldRouteServerTraffic()) {
-        const int physicalTag = inPathPhysicalTag();
-        return new FutureRequestWrapper(std::async(std::launch::async, [&target, count, physicalTag]() {
+        const auto expected = InPathBmtProtocol::expectEnvelope();
+        return new FutureRequestWrapper(std::async(std::launch::async, [&target, count, expected]() {
             std::vector<int64_t> envelope;
-            receive(envelope, 64, Conf::IN_PATH_SWITCH_RANK, physicalTag);
-            auto payload = InPathBmtProtocol::unpackPayload(envelope);
+            receive(envelope, 64, Conf::IN_PATH_SWITCH_RANK, expected.transportTag);
+            auto payload = InPathBmtProtocol::openEnvelope(envelope, expected);
             if (count >= 0 && static_cast<int>(payload.size()) > count) {
                 payload.resize(count);
             }

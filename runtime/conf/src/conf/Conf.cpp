@@ -88,6 +88,7 @@ Conf::SimulationLevelT getSimulationLevel(int argc, char **argv, Conf::Simulatio
     throw std::runtime_error("Unsupported --simulation_level. Expected software or simulator.");
 }
 
+
 }
 
 void Conf::init(int argc, char **argv) {
@@ -117,6 +118,12 @@ void Conf::init(int argc, char **argv) {
     IN_PATH_HW_RESPONSE_BLOCK_CYCLES = getInt64(argc, argv, "in_path_hw_response_block_cycles", IN_PATH_HW_RESPONSE_BLOCK_CYCLES);
     IN_PATH_HW_AXIS_BEAT_CYCLES = getInt64(argc, argv, "in_path_hw_axis_beat_cycles", IN_PATH_HW_AXIS_BEAT_CYCLES);
     IN_PATH_TIMING_TRACE = getString(argc, argv, "in_path_timing_trace", IN_PATH_TIMING_TRACE);
+    if (getString(argc, argv, "bmt_key_mode", "") != "") {
+        throw std::runtime_error("--bmt_key_mode was removed: session keys are the only mode.");
+    }
+    SWITCH_PUBLIC_KEY_PATH = getString(argc, argv, "switch_public_key", SWITCH_PUBLIC_KEY_PATH);
+    SWITCH_PRIVATE_KEY_PATH = getString(argc, argv, "switch_private_key", SWITCH_PRIVATE_KEY_PATH);
+    IDENTITY_KEY_DIR = getString(argc, argv, "identity_key_dir", IDENTITY_KEY_DIR);
     if (IN_PATH_HW_CLOCK_HZ < 0 || IN_PATH_HW_BMT_PAIR_CYCLES < 0 ||
         IN_PATH_HW_REQUEST_FIXED_CYCLES < 0 || IN_PATH_HW_REQUEST_BLOCK_CYCLES < 0 ||
         IN_PATH_HW_PAYLOAD_WORD_CYCLES < 0 || IN_PATH_HW_BMT_APPEND_CYCLES < 0 ||

@@ -123,5 +123,7 @@ cycles, more than the switch's own 125. So the generator sets the steady rate.
 | `gcm_ref.py` | Plain-Python AES-128 and AES-GCM |
 | `auth_ref.py` | Request builder |
 | `x25519_ref.py`, `hkdf_ref.py` | Used only to derive the test keys |
+| `keyprov_ref.py` | Per-run session keys (server -> switch: X25519 + HKDF + AES-GCM, HMAC-SHA256 with the server identity key, first-key-only at the switch) of the C++ runtime; `python3 keyprov_ref.py` self-checks and prints the vector `runtime/test/BmtKeyProvisioningTest.cpp` checks byte for byte |
+| `inpath_ref.py` | In-path protocol v2 of the C++ runtime (request / envelope, GCM-SIV MAC, per-lane rounds, share entries); `python3 inpath_ref.py` self-checks and prints the vectors `runtime/test/InPathProtocolTest.cpp` checks byte for byte. The RTL testbenches (`compat_ref.py`, `protocol_v2.py`) still model the current bitstream until the switch RTL is updated |
 | `test_protocol_v2.py` | Self-test of the protocol model |
 | `common.sh`, `run_*.sh` | Build and run scripts |

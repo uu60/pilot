@@ -3,6 +3,9 @@
 #include "comm/protocol/EthernetFrameCodec.h"
 #include "comm/protocol/PilotMessage.h"
 #include "comm/switch/SoftwareBmtEngine.h"
+#include "comm/security/BmtCrypto.h"
+#include "comm/security/BmtKeyProvisioning.h"
+#include "conf/Conf.h"
 #include "utils/Log.h"
 
 #include <algorithm>
@@ -47,6 +50,10 @@ bool tapDebugEnabled() {
 
 int peerServerRank(int rank) {
     return rank == Comm::SERVER0_RANK ? Comm::SERVER1_RANK : Comm::SERVER0_RANK;
+}
+
+bool isServerToServer(const PilotMessage &message) {
+    return isServerRank(message.senderRank) && isServerRank(message.receiverRank);
 }
 
 bool isServerSwitchRequest(const PilotMessage &message) {
@@ -146,6 +153,32 @@ void runSwitch(std::array<Port, 3> &ports) {
     }
 
     Log::i("pilot TAP switch started.");
+    // Single-threaded: a request whose destination server has not sent its
+    // key yet waits here instead of blocking the loop.
+    std::vector<PilotMessage> deferred;
+    auto forward = [&](const PilotMessage &message) {
+        if (isServerToServer(message) && !isServerSwitchRequest(message)) {
+            // Server <-> server traffic must be an authenticated request.
+            Log::e("tap switch: dropped a server-to-server message that is not a request.");
+            return;
+        }
+        if (isServerSwitchRequest(message) &&
+            (!BmtCrypto::hasKeys(message.senderRank) || !BmtCrypto::hasKeys(peerServerRank(message.senderRank)))) {
+            deferred.push_back(message);
+            return;
+        }
+        PilotMessage out = message;
+        if (isServerSwitchRequest(message)) {
+            try {
+                out = transformServerRequest(message);
+            } catch (const SoftwareBmtEngine::Rejected &e) {
+                Log::e(std::string("tap switch: dropped a request: ") + e.what());
+                return;
+            }
+        }
+        sendFrame(fdByRank[static_cast<size_t>(out.receiverRank)], out,
+                  interfaceByRank[static_cast<size_t>(out.receiverRank)]);
+    };
     std::array<uint8_t, 65536> buffer{};
     while (true) {
         fd_set readSet;
@@ -193,13 +226,23 @@ void runSwitch(std::array<Port, 3> &ports) {
                        " tag=" + std::to_string(message.tag) +
                        " type=" + std::to_string(message.type));
             }
-            if (message.receiverRank < 0 || message.receiverRank >= static_cast<int>(fdByRank.size())) {
+            if (message.receiverRank == Conf::IN_PATH_SWITCH_RANK) {
+                // A server's BMT key. Its sender is the port it came in on.
+                if (isServerRank(port.rank) && message.senderRank == port.rank &&
+                    message.tag == BmtKeyProvisioning::KEY_TAG &&
+                    BmtKeyProvisioning::acceptAtSwitch(port.rank, message.words) ==
+                    BmtKeyProvisioning::Accept::INSTALLED) {
+                    std::vector<PilotMessage> waiting;
+                    waiting.swap(deferred);
+                    for (auto &m: waiting) forward(m);
+                }
                 continue;
             }
-
-            PilotMessage out = isServerSwitchRequest(message) ? transformServerRequest(message) : message;
-            sendFrame(fdByRank[static_cast<size_t>(out.receiverRank)], out,
-                      interfaceByRank[static_cast<size_t>(out.receiverRank)]);
+            if (message.receiverRank < 0 || message.receiverRank >= static_cast<int>(fdByRank.size()) ||
+                message.senderRank != port.rank) {
+                continue;   // the sender is the port a frame came in on
+            }
+            forward(message);
         }
     }
 }
@@ -220,6 +263,13 @@ int main(int argc, char **argv) {
     };
 
     try {
+        if (getStringArg(argc, argv, "bmt_key_mode", "") != "") {
+            throw std::runtime_error("--bmt_key_mode was removed: session keys are the only mode.");
+        }
+        Conf::SWITCH_PRIVATE_KEY_PATH = getStringArg(argc, argv, "switch_private_key",
+                                                     Conf::SWITCH_PRIVATE_KEY_PATH);
+        Conf::IDENTITY_KEY_DIR = getStringArg(argc, argv, "identity_key_dir", Conf::IDENTITY_KEY_DIR);
+        BmtKeyProvisioning::initSwitch();
         runSwitch(ports);
     } catch (const std::exception &e) {
         Log::e(e.what());

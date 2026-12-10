@@ -30,10 +30,6 @@
 #endif
 
 namespace {
-int inPathPhysicalTag() {
-    return Comm::TAG_SWITCH_LANE_BASE + IntermediateDataSupport::currentLane();
-}
-
 int peerRankFor(int rank) {
     if (rank == Comm::SERVER0_RANK) return Comm::SERVER1_RANK;
     if (rank == Comm::SERVER1_RANK) return Comm::SERVER0_RANK;
@@ -390,10 +386,10 @@ void L2Comm::serverSendImpl_(const int64_t &source, int width, int tag) {
 void L2Comm::serverSendImpl_(const std::vector<int64_t> &source, int width, int tag) {
     (void) width;
     if (!isServer_()) return Comm::serverSendImpl_(source, width, tag);
-    auto request = InPathBmtProtocol::makeRequest(
-        tag, IntermediateDataSupport::consumeBitwiseBmtRequestCount(), source);
-    sendMessage(PilotMessage{_rank, peerRankFor(_rank), inPathPhysicalTag(), VECTOR_MESSAGE,
-                             std::move(request), {}});
+    (void) tag;
+    auto request = InPathBmtProtocol::makeRequest(source);
+    sendMessage(PilotMessage{_rank, peerRankFor(_rank), request.transportTag, VECTOR_MESSAGE,
+                             std::move(request.words), {}});
 }
 void L2Comm::serverReceiveImpl_(int64_t &source, int width, int tag) {
     if (!isServer_()) return Comm::serverReceiveImpl_(source, width, tag);
@@ -405,8 +401,10 @@ void L2Comm::serverReceiveImpl_(int64_t &source, int width, int tag) {
 void L2Comm::serverReceiveImpl_(std::vector<int64_t> &source, int width, int tag) {
     (void) width;
     if (!isServer_()) return Comm::serverReceiveImpl_(source, width, tag);
-    auto envelope = _inbox.wait(peerRankFor(_rank), inPathPhysicalTag(), VECTOR_MESSAGE).words;
-    source = InPathBmtProtocol::unpackPayload(envelope);
+    (void) tag;
+    const auto expected = InPathBmtProtocol::expectEnvelope();
+    auto envelope = _inbox.wait(peerRankFor(_rank), expected.transportTag, VECTOR_MESSAGE).words;
+    source = InPathBmtProtocol::openEnvelope(envelope, expected);
 }
 
 AbstractRequest *L2Comm::serverSendAsyncImpl_(const int64_t &source, int width, int tag) {
@@ -414,32 +412,34 @@ AbstractRequest *L2Comm::serverSendAsyncImpl_(const int64_t &source, int width, 
 }
 AbstractRequest *L2Comm::serverSendAsyncImpl_(const std::vector<int64_t> &source, int width, int tag) {
     if (!isServer_()) return Comm::serverSendAsyncImpl_(source, width, tag);
-    auto request = InPathBmtProtocol::makeRequest(
-        tag, IntermediateDataSupport::consumeBitwiseBmtRequestCount(), source);
+    (void) tag;
+    auto request = InPathBmtProtocol::makeRequest(source);
     const int peer = peerRankFor(_rank);
-    const int physicalTag = inPathPhysicalTag();
     return new FutureRequestWrapper(std::async(std::launch::async,
-        [this, peer, physicalTag, request = std::move(request)] {
-            sendMessage(PilotMessage{_rank, peer, physicalTag, VECTOR_MESSAGE, request, {}});
+        [this, peer, request = std::move(request)] {
+            sendMessage(PilotMessage{_rank, peer, request.transportTag, VECTOR_MESSAGE, request.words, {}});
         }));
 }
 AbstractRequest *L2Comm::serverReceiveAsyncImpl_(int64_t &target, int width, int tag) {
     if (!isServer_()) return Comm::serverReceiveAsyncImpl_(target, width, tag);
+    (void) tag;
     const int peer = peerRankFor(_rank);
-    const int physicalTag = inPathPhysicalTag();
-    return new FutureRequestWrapper(std::async(std::launch::async, [&target, peer, physicalTag, this] {
-        auto payload = InPathBmtProtocol::unpackPayload(
-            _inbox.wait(peer, physicalTag, VECTOR_MESSAGE).words);
+    const auto expected = InPathBmtProtocol::expectEnvelope();
+    return new FutureRequestWrapper(std::async(std::launch::async, [&target, peer, expected, this] {
+        auto payload = InPathBmtProtocol::openEnvelope(
+            _inbox.wait(peer, expected.transportTag, VECTOR_MESSAGE).words, expected);
         if (payload.empty()) throw std::runtime_error("Missing scalar payload in L2 switch envelope.");
         target = payload[0];
     }));
 }
 AbstractRequest *L2Comm::serverReceiveAsyncImpl_(std::vector<int64_t> &target, int count, int width, int tag) {
     if (!isServer_()) return Comm::serverReceiveAsyncImpl_(target, count, width, tag);
+    (void) tag;
     const int peer = peerRankFor(_rank);
-    const int physicalTag = inPathPhysicalTag();
-    return new FutureRequestWrapper(std::async(std::launch::async, [&target, count, peer, physicalTag, this] {
-        target = InPathBmtProtocol::unpackPayload(_inbox.wait(peer, physicalTag, VECTOR_MESSAGE).words);
+    const auto expected = InPathBmtProtocol::expectEnvelope();
+    return new FutureRequestWrapper(std::async(std::launch::async, [&target, count, peer, expected, this] {
+        target = InPathBmtProtocol::openEnvelope(_inbox.wait(peer, expected.transportTag, VECTOR_MESSAGE).words,
+                                                 expected);
         if (count >= 0 && static_cast<int>(target.size()) > count) target.resize(count);
     }));
 }

@@ -26,6 +26,9 @@ LANES=${LANES:-4}
 # entries, a 102 + 68B byte response. The switch accepts P <= 18 (it sizes the
 # payload limit for 24 entries), so B <= 9 here.
 BIN=$HOME/pilot_hw
+# Needs a bitstream that runs protocol v2 with provisioned session keys (the
+# current one carries fixed demo keys and the previous format). Key files:
+# --switch_public_key, --identity_key_dir (see README).
 COMMON="--comm=l2 --simulation_level=simulator --in_path_max_parallelism=$LANES --in_path_bmt_bundle_size=${RT_BUNDLE:-8} $*"
 case $WHAT in
     db_sort)     PROG=pilot_db_sort;        LINK="--l2_client_tcp_port=$PORT" ;;

@@ -5,6 +5,7 @@
 #include "comm/protocol/PilotPacket.h"
 #include "comm/protocol/PilotWireMessageCodec.h"
 #include "comm/switch/SoftwareBmtEngine.h"
+#include "comm/security/BmtKeyProvisioning.h"
 #include "conf/Conf.h"
 #include "utils/Log.h"
 
@@ -171,7 +172,43 @@ void TcpSoftwareSwitch::run() {
                 if (!receiveMessage(fdByRank[static_cast<size_t>(srcRank)], message)) {
                     break;
                 }
-                auto out = isServerSwitchRequest(message) ? transformServerRequest(message) : message;
+                if (message.receiverRank == Conf::IN_PATH_SWITCH_RANK) {
+                    // The only message addressed to the switch: a server's
+                    // BMT key. Its sender is the connection, not a header field.
+                    if (message.tag == BmtKeyProvisioning::KEY_TAG &&
+                        BmtKeyProvisioning::acceptAtSwitch(srcRank, message.words) ==
+                        BmtKeyProvisioning::Accept::UNUSABLE) {
+                        // Authentic but made for another switch key pair.
+                        // This switch lives for one run: stop it instead of
+                        // letting the run hang. Forged and duplicate key
+                        // messages are only dropped.
+                        Log::e("TCP software switch: stopping, server " + std::to_string(srcRank) +
+                               " has no usable BMT key (check --switch_public_key / --switch_private_key).");
+                        for (int fd: fdByRank) {
+                            if (fd >= 0) shutdown(fd, SHUT_RDWR);
+                        }
+                        break;
+                    }
+                    continue;
+                }
+                // The sender is the connection, not a header field.
+                if (message.senderRank != srcRank) {
+                    continue;
+                }
+                PilotMessage out = message;
+                if (Comm::isServerRank(message.senderRank) && Comm::isServerRank(message.receiverRank)) {
+                    // Server <-> server traffic must be an authenticated request.
+                    if (!isServerSwitchRequest(message)) {
+                        Log::e("TCP software switch: dropped a server-to-server message that is not a request.");
+                        continue;
+                    }
+                    try {
+                        out = transformServerRequest(message);
+                    } catch (const SoftwareBmtEngine::Rejected &e) {
+                        Log::e(std::string("TCP software switch: dropped a request: ") + e.what());
+                        continue;
+                    }
+                }
                 if (!isValidPilotRank(out.receiverRank)) {
                     continue;
                 }

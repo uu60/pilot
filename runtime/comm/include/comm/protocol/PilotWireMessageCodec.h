@@ -18,6 +18,10 @@ public:
 
     static std::vector<uint8_t> encode(const PilotMessage &message);
 
+    // The 32-byte header of a vector message with `items` words; the flags
+    // come from message.words[0] (request / envelope magic).
+    static std::vector<uint8_t> encodeHeader(const PilotMessage &message, size_t items);
+
     static bool decode(const uint8_t *data, size_t size, PilotMessage &message);
 
     static bool payloadBytesFromHeader(const uint8_t *data, size_t size, size_t &payloadBytes);

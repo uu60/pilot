@@ -85,29 +85,95 @@ pilot endpoint code must not explicitly request BMT from a switch
 
 This keeps the software switch, C++ TAP switch, BMv2, and future FPGA direction aligned: the switch is in the path, while the two compute parties treat communication as peer-to-peer.
 
-## Encrypted BMT Trailer
+## In-Path Protocol (v2)
 
-The C++ software-switch paths encrypt each destination server's BMT share
-before appending it to the peer payload. The clear `e/f` payload remains on the
-wire. Each encrypted BMT entry has the same 52-byte shape as the FPGA RTL:
+Every server-to-server message travels through the switch: the sender's
+request goes to the switch, which checks it, attaches the destination's BMT
+shares and forwards it to the peer as an envelope. Both are authenticated;
+there is no unauthenticated mode (the former "compat" format is gone).
 
 ```text
-IV (12 bytes) | AES-GCM ciphertext for a_i,b_i,c_i (24 bytes) | tag (16 bytes)
+request  (server i -> switch)  REQUEST_MAGIC, round, lane, count, P, payload, MAC
+envelope (switch -> server j)  ENVELOPE_MAGIC, P, N, i, j, round, lane, payload,
+                               N share entries, MAC
+share entry                    IV (12) | AES-128-GCM(K_bmt_j, a||b||c) (24) | tag (16)
 ```
 
-Server 0 and server 1 use independent simulation keys. The keys currently
-mirror the placeholder RTL keys and model the eventual per-server channels;
-they are not production key provisioning. The receiving server authenticates
-and decrypts its entries before placing raw shares into its lane-local BMT
-queue. AES-GCM authentication binds the destination, lane, operator tag, entry
-index, and the clear `e/f` payload, so an encrypted entry cannot be moved to a
-different request or paired with a modified payload.
+- **MAC.** AES-128-GCM-SIV used as a MAC (RFC 8452, empty plaintext, zero
+  nonce), under the sender's K_req_i for a request and the destination's
+  K_rsp_j for an envelope. It covers the whole message and its transport
+  header (ranks, transport tag), as the switch hardware computes it.
+- **Rounds.** `round` counts the messages a server sends on a lane. The
+  receiver accepts an envelope only for the lane and round it is waiting for,
+  so a replayed, reordered or misdelivered envelope is rejected and its
+  shares are never used. The switch serves each (server, lane, round) once,
+  within a 64-round window, so a replayed request does not get fresh shares.
+  The two servers send on a lane in the same order, so (lane, round) also
+  pairs the two requests whose shares belong together. The transport tag is
+  `2^20 + lane*4096 + round mod 4096`, so each receive picks its own message.
+- **Shares.** IV = P_sw (48 random bits per switch start) || 48-bit counter;
+  the envelope MAC binds them to the payload, lane and round.
 
-The RTL currently authenticates the clear payload with its response HMAC
-instead of AES-GCM AAD. This difference does not change the 52-byte encrypted
-BMT size used by the timing model, but a direct C++ endpoint-to-FPGA deployment
-will need one common authentication convention and the planned key
-provisioning interface.
+The switch drops a request with a bad MAC, a replayed round or a mismatched
+transport tag, and any server-to-server message that is not a request.
+References: `rtl_sim/inpath_ref.py` (byte-exact with
+`runtime/test/InPathProtocolTest.cpp`).
+
+### Session keys: fresh per run
+
+Each server has its own BMT key, shared only with the switch; the other server
+never learns it (with both keys a server could open the peer's shares). The
+key is new on every start.
+
+Long-term keys, installed once over the trusted management plane:
+
+- the switch's X25519 key pair: servers get the public key
+  (`--switch_public_key`, PEM), the switch reads the private key
+  (`--switch_private_key`);
+- one 32-byte identity key per server, `server<r>_identity.key` (64 hex digits)
+  in `--identity_key_dir`: server r holds its own, the switch holds both.
+
+At start-up (`BmtKeyProvisioning`):
+
+1. Each server draws a fresh 32-byte session secret, encrypts it to the
+   switch's public key with a fresh ephemeral X25519 key (ECIES: X25519,
+   HKDF-SHA256, AES-128-GCM), adds an HMAC-SHA256 under its identity key and
+   sends the 128-byte key message to the switch before any BMT traffic.
+2. The switch checks the HMAC first. A message that fails is not from that
+   server and is dropped. The switch takes only the first valid key of each
+   server per run, so a second or replayed key message cannot swap the key
+   mid-run.
+3. Both sides derive the session keys from the secret with HKDF-SHA256:
+   K_bmt (share entries), K_req and K_rsp (message MACs).
+
+A frame recorded in an earlier run was encrypted under a key the server no
+longer holds, so replaying it fails AES-GCM authentication and its shares can
+never be used twice. Without the identity key nobody can register a key in a
+server's name, even though the switch's public key is public. An old run's key
+message replayed before the server's own one, against a switch that kept the
+same key pair, can at most make the switch use a stale key, which the server
+then rejects (denial of service, no reuse); a switch that draws a new key pair
+per boot rejects it outright. Replay inside one run is stopped by the rounds
+(above).
+
+Keys for a deployment (never commit them; `keys/` and `*.pem` are ignored):
+
+```bash
+mkdir -p keys
+openssl genpkey -algorithm X25519 -out keys/switch_x25519.pem
+openssl pkey -in keys/switch_x25519.pem -pubout -out keys/switch_x25519_pub.pem
+openssl rand -hex 32 > keys/server0_identity.key
+openssl rand -hex 32 > keys/server1_identity.key
+```
+
+`pilot_routed_launcher` (software mode) makes fresh keys for every launch in a
+private temporary directory and removes them afterwards. The software switch
+draws its triples from OpenSSL's CSPRNG.
+
+There are no built-in keys. The current FPGA bitstream still carries fixed
+demo keys and speaks the previous format, so it cannot serve this runtime
+until the switch RTL is updated (key provisioning on the card, protocol v2 as
+above).
 
 ## FPGA-Calibrated Timing Traces
 
@@ -284,7 +350,7 @@ When using in-path BMTs, run operators that require AND inside a lane worker. Th
 
 - Only Boolean batch MPC operators are supported.
 - The original MPI switch is a software baseline.
-- The C++ MPI, TCP, and TAP switch paths encrypt BMT shares with simulation-only AES-GCM keys.
+- The C++ MPI, TCP, and TAP switch paths run protocol v2 with per-run session keys.
 - The C++ TAP switch is the current full external simulator reference.
 - The BMv2/P4 switch is a bounded functional prototype and currently uses fake all-zero BMT data.
 - Parallelism is fixed at initialization time.
@@ -293,7 +359,7 @@ When using in-path BMTs, run operators that require AND inside a lane worker. Th
 - A single `BitwiseAndOperator` batch may not exceed the configured BMT bundle size.
 - `BitwiseMutexOperator` consumes two AND streams, so its batch size should not exceed half of the BMT bundle size.
 - Multi-column sort currently uses a packed comparison key and supports total key width up to 62 bits.
-- TPM-backed key provisioning and direct decryption of the current RTL response format are not implemented yet.
+- The FPGA switch does not run this protocol yet: it carries fixed demo keys and the previous frame format, so hardware runs need the updated RTL. Client-server messages are not authenticated yet.
 
 ## Relationship to Parsec
 

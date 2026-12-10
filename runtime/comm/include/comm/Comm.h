@@ -14,7 +14,13 @@ public:
     static constexpr int SERVER1_RANK = 1;
     static constexpr int CLIENT_RANK = 2;
     static constexpr int DEFAULT_SWITCH_RANK = 3;
-    static constexpr int TAG_SWITCH_LANE_BASE = 10000;
+    // Transport tag of in-path server traffic: one per (lane, round), so each
+    // receive picks exactly its own message. The round is taken modulo
+    // IN_PATH_ROUND_WINDOW here (the full round is in the authenticated
+    // message); a lane never has that many messages in flight.
+    static constexpr int TAG_SWITCH_LANE_BASE = 1 << 20;
+    static constexpr int IN_PATH_ROUND_WINDOW = 4096;
+    static int inPathTag(int lane, uint64_t round);
 
     inline static std::atomic_int64_t _totalTime = 0;
 
@@ -28,6 +34,10 @@ public:
     static void init(int argc, char **argv);
 
     static void finalize();
+
+    // Server -> switch control message (the BMT key message). The switch is
+    // rank Conf::IN_PATH_SWITCH_RANK; MPI needs a non-negative tag.
+    static void sendToSwitch(const std::vector<int64_t> &words);
 
     static bool isServer();
 

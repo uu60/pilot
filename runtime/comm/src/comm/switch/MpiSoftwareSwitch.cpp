@@ -3,6 +3,7 @@
 #include "comm/Comm.h"
 #include "comm/protocol/InPathBmtProtocol.h"
 #include "comm/switch/SoftwareBmtEngine.h"
+#include "comm/security/BmtKeyProvisioning.h"
 #include "conf/Conf.h"
 #include "utils/Log.h"
 
@@ -33,6 +34,26 @@ void MpiSoftwareSwitch::run() {
     }
 
     Log::i("MPI in-path BMT software switch started.");
+    // This loop is single-threaded and encrypting for a server waits for that
+    // server's key, so take both key messages before serving any request.
+    {
+        for (int server: {Comm::SERVER0_RANK, Comm::SERVER1_RANK}) {
+            // MPI names the true source, so a key message that is not
+            // accepted here is a configuration error (wrong identity or
+            // switch key): stop instead of waiting forever.
+            std::vector<int64_t> words(BmtKeyProvisioning::MESSAGE_WORDS);
+            MPI_Status keyStatus{};
+            MPI_Recv(words.data(), static_cast<int>(words.size()), MPI_INT64_T, server,
+                     BmtKeyProvisioning::MPI_KEY_TAG, MPI_COMM_WORLD, &keyStatus);
+            int count = 0;
+            MPI_Get_count(&keyStatus, MPI_INT64_T, &count);
+            words.resize(static_cast<size_t>(count));
+            if (BmtKeyProvisioning::acceptAtSwitch(server, words) != BmtKeyProvisioning::Accept::INSTALLED) {
+                throw std::runtime_error("MPI software switch: server " + std::to_string(server) +
+                                         " sent no usable BMT key (check --identity_key_dir and the switch keys).");
+            }
+        }
+    }
     int shutdowns = 0;
     while (shutdowns < 2) {
         MPI_Status status{};
@@ -47,10 +68,23 @@ void MpiSoftwareSwitch::run() {
             ++shutdowns;
             continue;
         }
+        if (status.MPI_TAG == BmtKeyProvisioning::MPI_KEY_TAG) {
+            BmtKeyProvisioning::acceptAtSwitch(status.MPI_SOURCE, request);
+            continue;
+        }
 
         const int dstRank = status.MPI_SOURCE == Comm::SERVER0_RANK
                                 ? Comm::SERVER1_RANK : Comm::SERVER0_RANK;
-        auto envelope = SoftwareBmtEngine::processRequest(status.MPI_SOURCE, status.MPI_TAG, request);
+        if (!Comm::isServerRank(status.MPI_SOURCE)) {
+            continue;
+        }
+        std::vector<int64_t> envelope;
+        try {
+            envelope = SoftwareBmtEngine::processRequest(status.MPI_SOURCE, status.MPI_TAG, request);
+        } catch (const SoftwareBmtEngine::Rejected &e) {
+            Log::e(std::string("MPI software switch: dropped a request: ") + e.what());
+            continue;
+        }
         MPI_Send(envelope.data(), static_cast<int>(envelope.size()), MPI_INT64_T,
                  dstRank, status.MPI_TAG, MPI_COMM_WORLD);
     }

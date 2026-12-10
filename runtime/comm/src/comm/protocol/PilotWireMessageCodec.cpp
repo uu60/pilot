@@ -97,6 +97,26 @@ std::vector<uint8_t> PilotWireMessageCodec::encode(const PilotMessage &message) 
     return out;
 }
 
+std::vector<uint8_t> PilotWireMessageCodec::encodeHeader(const PilotMessage &message, size_t items) {
+    if (items > std::numeric_limits<uint32_t>::max() / sizeof(int64_t)) {
+        throw std::runtime_error("Pilot wire message payload is too large.");
+    }
+    std::vector<uint8_t> out;
+    out.reserve(HEADER_SIZE);
+    appendU32(out, MAGIC);
+    appendU8(out, VERSION);
+    appendU8(out, static_cast<uint8_t>(message.type));
+    appendU16(out, static_cast<uint16_t>(HEADER_SIZE));
+    appendU16(out, static_cast<uint16_t>(message.senderRank));
+    appendU16(out, static_cast<uint16_t>(message.receiverRank));
+    appendU32(out, static_cast<uint32_t>(message.tag));
+    appendU32(out, static_cast<uint32_t>(items));
+    appendU32(out, static_cast<uint32_t>(items * sizeof(int64_t)));
+    appendU32(out, flagsForMessage(message));
+    appendU32(out, 0);
+    return out;
+}
+
 bool PilotWireMessageCodec::decode(const uint8_t *data, size_t size, PilotMessage &message) {
     size_t payloadBytes = 0;
     if (!payloadBytesFromHeader(data, size, payloadBytes)) {
