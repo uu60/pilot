@@ -18,6 +18,13 @@ public:
     inline static std::string L2_INTERFACE_SERVER0 = "tap0";
     inline static std::string L2_INTERFACE_SERVER1 = "tap1";
     inline static std::string L2_INTERFACE_CLIENT = "tap2";
+    // L2 only: carry client <-> server messages over TCP instead of the L2
+    // path (the client is a simulated data holder; the in-path switch may
+    // have no client port). 0 = off: the client uses L2_INTERFACE_CLIENT.
+    // The client listens on L2_CLIENT_TCP_PORT; servers connect to
+    // L2_CLIENT_TCP_HOST:L2_CLIENT_TCP_PORT.
+    inline static int L2_CLIENT_TCP_PORT = 0;
+    inline static std::string L2_CLIENT_TCP_HOST = "127.0.0.1";
     inline static bool ENABLE_CLASS_WISE_TIMING = false;
     inline static bool ENABLE_SIMD = false;
     inline static bool DISABLE_MULTI_THREAD = false;

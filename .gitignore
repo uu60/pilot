@@ -132,3 +132,8 @@ install
 
 benchmark*.csv
 secrecy/
+
+# local build outputs
+__pycache__/
+rtl/u55c/host/pilotctl
+rtl/u55c/host/rawio

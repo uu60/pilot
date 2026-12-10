@@ -99,6 +99,8 @@ void Conf::init(int argc, char **argv) {
         getString(argc, argv, "routed_tap_server1", L2_INTERFACE_SERVER1));
     L2_INTERFACE_CLIENT = getString(argc, argv, "l2_client",
         getString(argc, argv, "routed_tap_client", L2_INTERFACE_CLIENT));
+    L2_CLIENT_TCP_PORT = getInt(argc, argv, "l2_client_tcp_port", L2_CLIENT_TCP_PORT);
+    L2_CLIENT_TCP_HOST = getString(argc, argv, "l2_client_tcp_host", L2_CLIENT_TCP_HOST);
     SIMULATION_LEVEL = getSimulationLevel(argc, argv,
         COMM_TYPE == L2 ? SIMULATION_SIMULATOR : SIMULATION_SOFTWARE);
     TCP_SWITCH_PORT = getInt(argc, argv, "tcp_switch_port", TCP_SWITCH_PORT);

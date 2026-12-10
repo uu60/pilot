@@ -16,12 +16,19 @@ What changes from v1 (decisions of 2026-11-20, see PROTOCOL_v2.md):
   * Keys: MAC_KEY_Si (256 bits, unchanged parameter) splits into
     K_req_i = bytes 0..15 (server i -> switch) and K_rsp_i = bytes 16..31
     (switch -> server i).
-  * No session handshake. SEQ / RSEQ work exactly as in v1; replay across a
-    reboot stays possible (accepted, PROTOCOL_v2.md 6.4).
+  * No session handshake. RSEQ works exactly as in v1. SEQ is checked
+    against a 64-entry anti-replay window per server (as IPsec): a SEQ
+    above the highest seen is accepted and slides the window; one up to 63
+    below it is accepted once; anything older is dropped. The links reorder
+    a few frames (the servers' DPUs), which a strict "SEQ > last" check
+    would drop. Replay across a reboot stays possible (accepted,
+    PROTOCOL_v2.md 6.4).
   * Triple IVs: P_sw (48 bits, per boot) || counter (48 bits), instead of
     96 random PRNG bits. 5 PRNG draws per triple instead of 9.
 """
 import struct
+SEQ_WIN = 64
+SEQ_WIN_ALL = (1 << SEQ_WIN) - 1   # all ones at boot: nothing below SEQ 1
 from gcm_ref import aes128, _ghash, gcm_decrypt
 
 # ---- constants (v1 values) -----------------------------------------------------
@@ -153,6 +160,7 @@ class Switch:
         self.p_sw = aes128(self.k_boot, bytes(16))[:6]     # 48 bits, per boot
         self.triple_ctr = 0
         self.last_seq = [0, 0]
+        self.seq_win = [SEQ_WIN_ALL, SEQ_WIN_ALL]   # bit d: last_seq - d seen
         self.rseq = [0, 0]
         self.fifo = [[], []]
         self.drops = {}
@@ -190,9 +198,15 @@ class Switch:
         if siv_mac(self.k_req[i], mac_input(f[:t], DIR_REQ, i)) != f[t:t + TAG_BYTES]:
             return self._drop("bad tag")
         seq = struct.unpack(">I", f[42:46])[0]
-        if not seq > self.last_seq[i]:
+        ls, w = self.last_seq[i], self.seq_win[i]
+        if seq > ls:
+            sh = seq - ls
+            self.seq_win[i] = 1 if sh >= SEQ_WIN else ((w << sh) | 1) & SEQ_WIN_ALL
+            self.last_seq[i] = seq
+        elif ls - seq < SEQ_WIN and not (w >> (ls - seq)) & 1:
+            self.seq_win[i] = w | (1 << (ls - seq))
+        else:
             return self._drop("replay / stale SEQ")
-        self.last_seq[i] = seq
         j = 1 - i
         if self.rseq[j] >= SEQ_LIMIT:
             return self._drop("destination RSEQ exhausted")

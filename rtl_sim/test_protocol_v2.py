@@ -164,6 +164,21 @@ check(sw.on_request(sv[0].request(1, 0x361, 7, 0, [])) is not None,
       "a server that resumes above its last SEQ (persisted) is served")
 
 # ---------------------------------------------------------------------------
+print("7b. SEQ anti-replay window (64): reordered requests are served once")
+sw = new_switch(3); sv = [Server(0, AES[0], MAC[0]), Server(1, AES[1], MAC[1])]
+rq = [sv[0].request(1, 0x370 + k, 7, 0, []) for k in range(70)]   # SEQ 1..70
+check(sw.on_request(rq[1]) is not None and sw.on_request(rq[0]) is not None,
+      "SEQ 2 then SEQ 1 (swapped on the link): both served")
+check(sw.on_request(rq[0]) is None and sw.on_request(rq[1]) is None,
+      "SEQ 1 / SEQ 2 again: dropped as replays")
+check(sw.on_request(rq[69]) is not None, "SEQ 70 (a jump of 68): served")
+check(sw.on_request(rq[5]) is None, "SEQ 6, 64 below the highest: dropped (outside the window)")
+check(sw.on_request(rq[6]) is not None, "SEQ 7, 63 below the highest: served once")
+check(sw.on_request(rq[6]) is None, "SEQ 7 again: dropped")
+check(sw.on_request(rq[68]) is not None and sw.on_request(rq[68]) is None,
+      "SEQ 69, just below the highest: served once")
+
+# ---------------------------------------------------------------------------
 print("8. triple IVs never repeat under a triple key (two switch boots)")
 pairs_ = [(k, iv) for k, iv, _ in LEDGER]
 check(len(pairs_) == len(set(pairs_)), f"{len(pairs_)} triple-entry encryptions, all (key, IV) distinct")

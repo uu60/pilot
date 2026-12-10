@@ -38,10 +38,16 @@ module tb_system;
     reg  [255:0]  seed_data  = 256'h5eed_0001_0203_0405_0607_0809_0a0b_0c0d_0e0f_1011_1213_1415_1617_1819;
     wire          keys_valid = dut.keys_valid;
 
+`ifndef SYS_BUNDLE
+`define SYS_BUNDLE 64
+`define SYS_RESP 8192
+`endif
     pilot_switch_top #(.AES_KEY_S0(V_ENC0), .AES_KEY_S1(V_ENC1),
-                       .MAC_KEY_S0(V_MAC0), .MAC_KEY_S1(V_MAC1)) dut (
+                       .MAC_KEY_S0(V_MAC0), .MAC_KEY_S1(V_MAC1),
+                       .BMT_BUNDLE_SIZE(`SYS_BUNDLE), .MAX_RESP_BYTES(`SYS_RESP)) dut (
         .clk(clk), .rst_n(rst_n),
         .seed_valid(seed_valid), .seed_data(seed_data),
+        .compat_mode(1'b0), .pend_timeout(16'd0), .pend_flush(1'b0),
         .s0_tdata(s_tdata[0]), .s0_tkeep(s_tkeep[0]), .s0_tlast(s_tlast[0]), .s0_tvalid(s_tvalid[0]), .s0_tready(s_tready[0]),
         .m0_tdata(m_tdata[0]), .m0_tkeep(m_tkeep[0]), .m0_tlast(m_tlast[0]), .m0_tvalid(m_tvalid[0]), .m0_tready(1'b1),
         .s1_tdata(s_tdata[1]), .s1_tkeep(s_tkeep[1]), .s1_tlast(s_tlast[1]), .s1_tvalid(s_tvalid[1]), .s1_tready(s_tready[1]),
@@ -66,7 +72,7 @@ module tb_system;
             end
 
     integer errors = 0, i, j, beat, nb, cyc, p;
-    integer c_auth, c_replay, c_over, c_unprov, fd;
+    integer c_auth, c_replay, c_over, c_unprov, c_dup, c_full, fd;
 
     // ---- per-state cycle counts for the frame being measured ----
     // meas rises at the negedge the first beat is offered and falls after
@@ -85,7 +91,7 @@ module tb_system;
     endtask
     // state encoding: pilot_switch_top state_t order
     task meas_print;
-        $display("    cycles: total %0d = IDLE %0d INGEST %0d PARSE %0d AUTH %0d BUILD_HDR %0d COPY_EF %0d POP_BMT %0d RMAC %0d OUTPUT %0d DONE %0d",
+        $display("    cycles: total %0d = IDLE %0d INGEST %0d PARSE %0d AUTH %0d BUILD_HDR %0d COPY_EF %0d POP_BMT %0d WAIT_BMT %0d OUTPUT %0d DONE %0d",
                  t_tot, st_cyc[0], st_cyc[1], st_cyc[2], st_cyc[9], st_cyc[3], st_cyc[4],
                  st_cyc[5], st_cyc[10], st_cyc[6], st_cyc[7]);
     endtask
@@ -119,6 +125,7 @@ module tb_system;
         begin
             c_auth = dut.auth_drops; c_replay = dut.replay_drops;
             c_over = dut.oversize_drops; c_unprov = dut.unprovisioned_drops;
+            c_dup = dut.dup_drops; c_full = dut.pend_full_drops;
             o_len = 0; o_frames = 0; o_port = -1;
             send(fi);
             cyc = 0;
@@ -141,6 +148,10 @@ module tb_system;
                          "not dropped as bad MAC");
                 4: check(o_frames == 0 && dut.unprovisioned_drops == c_unprov + 1,
                          "not dropped as unprovisioned");
+                5: check(o_frames == 0 && dut.dup_drops == c_dup + 1,
+                         "not dropped as a duplicate (lane, tag)");
+                6: check(o_frames == 0 && dut.pend_full_drops == c_full + 1,
+                         "not dropped for a full pending table");
             endcase
             if (o_frames == 1) begin
                 $fwrite(fd, "%0d ", o_port);
@@ -188,9 +199,11 @@ module tb_system;
         for (i = 1; i < NF; i = i + 1) run_frame(i);
 
         i = -1;
-        check(o_total == 4, "total responses");
-        check(dut.last_seq_s0 == 2 && dut.last_seq_s1 == 2, "final request SEQ marks");
-        check(dut.resp_seq_s0 == 2 && dut.resp_seq_s1 == 2, "final response RSEQ counters");
+        check(o_total == 8, "total responses");
+        check(dut.last_seq_s0 == 4 && dut.last_seq_s1 == 4, "final request SEQ marks");
+        check(dut.resp_seq_s0 == 4 && dut.resp_seq_s1 == 4, "final response RSEQ counters");
+        // lane 5 / C1 is still pending (its peer never came); the others were freed
+        check($countones(dut.ps_v) == 1, "pending slots left: exactly lane 5");
         $fclose(fd);
         if (errors == 0) $display("PASS: %0d frames, switch-side checks", NF);
         else             $display("FAILED: %0d errors", errors);

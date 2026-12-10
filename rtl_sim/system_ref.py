@@ -15,8 +15,9 @@ Q_sw and the boot nonce. It never sees d_sw or the keys the switch derived.
       - every real triple entry decrypts and authenticates (AES-128-GCM, the
         destination's enc key) and does NOT decrypt with the other server's
         key; padding entries are all zero; no IV repeats under a key
-      - pairing entry k of server 0's stream with entry k of server 1's:
-            (a0 ^ a1) & (b0 ^ b1) == c0 ^ c1
+      - pairing as the software switch (SoftwareBmtEngine): the two responses
+        of one (lane, tag) carry the two halves of the same triples, entry k
+        with entry k: (a0 ^ a1) & (b0 ^ b1) == c0 ^ c1
 Key derivation (server side, independent of the switch):
       S_i = X25519(d_i, Q_sw)
       enc_i, mac_i = HKDF(salt=nonce, ikm=S_i, "pilot-bmt-enc/req-mac-s<i>"||Q_sw||Q_i)
@@ -33,7 +34,9 @@ NINE = (9).to_bytes(32, "little")
 # The switch's PUBLIC key: pilot_keyprov's default Q_SW parameter (placeholder
 # pair, RFC 7748 6.1 "Alice"). The servers are given this value, nothing else.
 Q_SW = bytes.fromhex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
-BUNDLE, ENTRY, REAL = 64, 52, 8          # BMT_BUNDLE_SIZE, bytes per entry, bmt_count asked
+import os
+BUNDLE = int(os.environ.get("BUNDLE", "64"))  # BMT_BUNDLE_SIZE (run_system.sh BUNDLE=24 ...)
+ENTRY, REAL = 52, min(8, BUNDLE)          # bytes per entry, bmt_count asked
 
 class Server:
     def __init__(self, i, d):
@@ -54,7 +57,10 @@ PL = [0x0123456789abcdef, 0xfedcba9876543210, 0x5555aaaa5555aaaa]
 WRONG_KEY = hashlib.sha256(b"not a provisioned key").digest()
 
 # (port, frame, expect, note, lane, payload words)
-#   expect: out / replay / auth / unprov
+#   expect: out / replay / auth / unprov / dup / full
+# Pairing is by (lane, tag), as in the software switch. Lanes 3 and 4 are
+# served in OPPOSITE orders by the two servers (server 0: lane 3 then 4,
+# server 1: lane 4 then 3) -- the case v2's FIFO-order pairing got wrong.
 def frames():
     s0, s1 = srv
     return [
@@ -62,17 +68,30 @@ def frames():
              "server0 request before provisioning", 3, PL[:2]),
         # ---- after provisioning ----
         (0, build_request(0, 1, 0xA1, 3, REAL, PL[:2], 1, s0.mac), "out",
-             "server0 seq1: 8 triples -> server1 gets s1 entries 0..7", 3, PL[:2]),
+             "server0 seq1 lane3/A1: first of the pair -> server1, s0 half parked", 3, PL[:2]),
         (1, build_request(1, 0, 0xB1, 4, REAL, PL[:3], 1, s1.mac), "out",
-             "server1 seq1: 8 triples -> server0 gets s0 entries 0..7", 4, PL[:3]),
+             "server1 seq1 lane4/B1: first of the pair -> server0, s1 half parked", 4, PL[:3]),
         (0, build_request(0, 1, 0xA2, 3, REAL, PL[:1], 2, WRONG_KEY), "auth",
              "server0 seq2 with a wrong MAC key", 3, PL[:1]),
-        (1, build_request(1, 0, 0xB2, 4, REAL, [], 2, s1.mac), "out",
-             "server1 seq2: -> server0 gets s0 entries 8..15", 4, []),
-        (0, build_request(0, 1, 0xA3, 5, REAL, PL[:1], 2, s0.mac), "out",
-             "server0 seq2: -> server1 gets s1 entries 8..15", 5, PL[:1]),
+        (1, build_request(1, 0, 0xA1, 3, REAL, [], 2, s1.mac), "out",
+             "server1 seq2 lane3/A1: second -> server0 gets the parked s0 half", 3, []),
+        (0, build_request(0, 1, 0xB1, 4, REAL, PL[:1], 2, s0.mac), "out",
+             "server0 seq2 lane4/B1: second -> server1 gets the parked s1 half", 4, PL[:1]),
         (0, build_request(0, 1, 0xA1, 3, REAL, PL[:2], 1, s0.mac), "replay",
              "replay of server0 seq1", 3, PL[:2]),
+        (0, build_request(0, 1, 0xC1, 5, REAL, PL[:1], 3, s0.mac), "out",
+             "server0 seq3 lane5/C1: first of a pair whose second never comes", 5, PL[:1]),
+        (0, build_request(0, 1, 0xC1, 5, REAL, PL[:1], 4, s0.mac), "dup",
+             "server0 seq4 lane5/C1 again while its first is pending", 5, PL[:1]),
+        (0, build_request(0, 1, 0xD1, 6, 0, PL[:2], 4, s0.mac), "out",
+             "server0 seq4 bmt_count 0: plain e/f, no triples, no slot", 6, PL[:2]),
+        # ---- the SEQ window: frames reordered on the link are served once ----
+        (1, build_request(1, 0, 0xD2, 6, 0, PL[:1], 4, s1.mac), "out",
+             "server1 seq4 (seq3 delayed on the link)", 6, PL[:1]),
+        (1, build_request(1, 0, 0xD3, 6, 0, PL[:2], 3, s1.mac), "out",
+             "server1 seq3 after seq4: inside the window, served", 6, PL[:2]),
+        (1, build_request(1, 0, 0xD3, 6, 0, PL[:2], 3, s1.mac), "replay",
+             "server1 seq3 again: replay", 6, PL[:2]),
     ]
 
 def gen():
@@ -89,7 +108,7 @@ def gen():
         f.write(f"localparam [255:0] V_MAC1 = 256'h{hx(srv[1].mac)};\n")
         f.write(f"localparam integer NF = {len(fr)};\n")
         f.write("task load_frames;\n  begin\n")
-        code = {"out": 0, "replay": 1, "auth": 2, "unprov": 4}
+        code = {"out": 0, "replay": 1, "auth": 2, "unprov": 4, "dup": 5, "full": 6}
         for i, (port, b, exp, note, _, _) in enumerate(fr):
             f.write(f"    // {i}: {note}\n")
             f.write(f"    f_port[{i}] = {port}; f_len[{i}] = {len(b)}; f_exp[{i}] = {code[exp]};\n")
@@ -106,7 +125,7 @@ def check():
     want = [f for f in frames() if f[2] == "out"]
     resp = [line.split() for line in open("responses.txt") if line.strip()]
     chk(len(resp) == len(want), f"{len(resp)} responses, expected {len(want)}")
-    shares = {0: [], 1: []}               # decrypted (a, b, c) per server, in arrival order
+    shares = {}                           # (lane, tag, dst) -> decrypted (a, b, c) in entry order
     ivs, last = set(), {0: 0, 1: 0}
     for n, ((port, hxs), (rport, req, _, note, lane, pl)) in enumerate(zip(resp, want)):
         port, fr = int(port), bytes.fromhex(hxs)
@@ -115,10 +134,7 @@ def check():
         tagname = f"response {n} ({note})"
         chk(port == dst, f"{tagname}: left on port {port}, expected {dst}")
         P = len(pl)
-        L = 102 + 8 * P + BUNDLE * ENTRY
-        chk(len(fr) == L + 16, f"{tagname}: length {len(fr)}, expected {L + 16}")
-        if len(fr) != L + 16:
-            continue
+        L = len(fr) - 16
         # 1. response MAC and sequence, as the destination checks them
         rt = lambda srv_: PV2.siv_mac(PV2.split_mac_key(srv_.mac)[1], PV2.mac_input(fr[:L], PV2.DIR_RSP, dst))
         chk(hmac.compare_digest(rt(me), fr[L:]),
@@ -133,13 +149,18 @@ def check():
         chk(fr[26:30] == req[26:30] and fr[90:94] == req[26:30], f"{tagname}: request tag echo")
         chk(struct.unpack(">Q", fr[94:102])[0] == lane, f"{tagname}: lane")
         chk(struct.unpack(">Q", fr[54:62])[0] == P, f"{tagname}: payload_size")
-        chk(struct.unpack(">Q", fr[62:70])[0] == 3 * BUNDLE, f"{tagname}: trailer_words")
+        nreal = REAL if struct.unpack(">Q", req[70:78])[0] else 0
+        nb = BUNDLE if nreal else 0
+        chk(len(fr) == 102 + 8 * P + nb * ENTRY + 16, f"{tagname}: length")
+        chk(struct.unpack(">Q", fr[62:70])[0] == 3 * nb, f"{tagname}: trailer_words")
+        key = (lane, fr[26:30], dst)
+        shares.setdefault(key, [])
         chk(fr[102:102 + 8 * P] == b"".join(struct.pack(">Q", w) for w in pl), f"{tagname}: payload copy")
         # 3. trailer: REAL entries encrypted to the destination, the rest zero
         tr = fr[102 + 8 * P:L]
-        for k in range(BUNDLE):
+        for k in range(nb):
             e = tr[ENTRY * k:ENTRY * (k + 1)]
-            if k >= REAL:
+            if k >= nreal:
                 chk(e == bytes(ENTRY), f"{tagname}: padding entry {k} not zero")
                 continue
             iv, ct, tg = e[:12], e[12:36], e[36:52]
@@ -152,18 +173,22 @@ def check():
             chk(gcm_decrypt(other.enc, iv, ct, tg) is None,
                 f"{tagname}: entry {k} decrypts with the OTHER server's key")
             if pt is not None:
-                shares[dst].append(struct.unpack(">QQQ", pt))
-    # 4. Beaver triples: entry k of each server's stream are shares of one triple
+                shares[key].append(struct.unpack(">QQQ", pt))
+    # 4. Beaver triples: the two halves of one (lane, tag), entry k with entry k
     M = (1 << 64) - 1
-    npair = min(len(shares[0]), len(shares[1]))
+    full, npair = [], 0
+    for (ln, tg, d), sh0 in shares.items():
+        if d != 0 or not sh0:
+            continue
+        sh1 = shares.get((ln, tg, 1), [])
+        chk(len(sh1) == len(sh0), f"lane {ln}: {len(sh0)} vs {len(sh1)} entries")
+        for k in range(min(len(sh0), len(sh1))):
+            (a0, b0, c0), (a1, b1, c1) = sh0[k], sh1[k]
+            a, b, c = a0 ^ a1, b0 ^ b1, c0 ^ c1
+            chk(c == a & b, f"lane {ln} triple {k}: c != a & b")
+            chk(a0 != a and b0 != b, f"lane {ln} triple {k}: a share equals the secret")
+            full.append((a, b)); npair += 1
     chk(npair == 2 * REAL, f"{npair} paired triples, expected {2 * REAL}")
-    full = []
-    for k in range(npair):
-        (a0, b0, c0), (a1, b1, c1) = shares[0][k], shares[1][k]
-        a, b, c = a0 ^ a1, b0 ^ b1, c0 ^ c1
-        chk(c == a & b, f"triple {k}: c != a & b")
-        chk(a0 != a and b0 != b, f"triple {k}: a share equals the secret")
-        full.append((a, b))
     chk(len(set(full)) == len(full) and all(a not in (0, M) and b not in (0, M) for a, b in full),
         "triples repeat or are trivial")
     for k in range(min(3, npair)):
@@ -172,7 +197,7 @@ def check():
     ok = not bad and len(resp) > 0
     print(("PASS" if ok else "FAIL") +
           f": {len(resp)} responses; {sum(map(len, shares.values()))} triple shares decrypted;"
-          f" {npair} triples with c = a & b across the two servers")
+          f" {npair} triples with c = a & b across the two servers (paired by lane, tag)")
     return ok
 
 if __name__ == "__main__":

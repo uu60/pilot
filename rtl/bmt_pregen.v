@@ -15,7 +15,7 @@
 //   tag [127:0] = GHASH_H(ct0, ct1, len) ^ E_K(IV || 1)
 //
 // PIPELINE (one triple per 5 cycles; v1: 77):
-//   draw   5 PRNG draws, one per cycle: a, b, s0_a, s0_b, s0_c
+//   draw   5 draws from drbg_aes_ctr (AES-128-CTR), one per cycle: a, b, s0_a, s0_b, s0_c
 //          (s1 = s0 ^ (a, b, c)); v1 also drew 4 IV words.
 //   inject 3 blocks per server into two AES pipelines, one per key
 //          (u_aes0 = key_s0, u_aes1 = key_s1): IV||1, IV||2, IV||3
@@ -80,7 +80,14 @@ module bmt_pregen #(
     output wire [127:0] pop_ct0_s1,
     output wire [127:0] pop_ct1_s1,
     output wire [127:0] pop_tag_s1,
-    output wire         pop_valid_s1
+    output wire         pop_valid_s1,
+
+    // GCM hash keys H_i = AES(key_si, 0), valid once the boot has computed
+    // them (before the first triple is generated). The switch uses them in
+    // the software-compatible mode to add the per-response AAD to each
+    // entry's tag (GHASH is linear; see pilot_switch_top, compat AAD engine).
+    output wire [127:0] gcm_h_s0,
+    output wire [127:0] gcm_h_s1
 );
 
     localparam CNTW = $clog2(FIFO_DEPTH) + 1;
@@ -109,17 +116,24 @@ module bmt_pregen #(
         if (!rst_n)              seeded_r <= 1'b0;
         else if (prng_seed_load) seeded_r <= 1'b1;
 
-    // A draw is rnd in a cycle with prng_adv high; the state then steps.
+    // A draw is rnd in a cycle with prng_adv high; the generator then steps.
+    // 2026-12-09: AES-128-CTR (drbg_aes_ctr.v) instead of xoshiro256++ --
+    // server 0's shares ARE raw draws, so the generator must be
+    // cryptographic. It runs ahead into a buffer: a triple starts only when
+    // all 5 of its draws are buffered (rnd_ok5), a boot draw waits for one.
     wire        prng_adv;
     wire [63:0] rnd;
+    wire        rnd_ok, rnd_ok5;
 
-    prng_xoshiro256pp u_prng (
+    drbg_aes_ctr u_prng (
         .clk       (clk),
         .rst_n     (rst_n),
         .seed_valid(prng_seed_load),
         .seed_data (seed_data),
         .advance   (prng_adv),
-        .rnd_out   (rnd)
+        .rnd_out   (rnd),
+        .avail1    (rnd_ok),
+        .avail5    (rnd_ok5)
     );
 
     // =========================================================================
@@ -236,11 +250,11 @@ module bmt_pregen #(
     wire [CNTW+3:0] need0 = count_s0 + inflight;
     wire [CNTW+3:0] need1 = count_s1 + inflight;
     wire room = (need0 < FIFO_DEPTH) && (need1 < FIFO_DEPTH);
-    wire start_triple = run && seeded_r && !drawing && room && (ctr != CTR_LAST);
+    wire start_triple = run && seeded_r && !drawing && room && (ctr != CTR_LAST) && rnd_ok5;
     wire draw_now     = start_triple || drawing;
 
     // the PRNG steps on every boot draw and every triple draw
-    assign prng_adv = draw_now || (boot == B_KB0) || (boot == B_KB1);
+    assign prng_adv = draw_now || (((boot == B_KB0) || (boot == B_KB1)) && rnd_ok);
 
     // triple complete (5th draw, s0_c = rnd) this cycle
     wire        t_done = drawing && (dcnt == 3'd4);
@@ -271,6 +285,9 @@ module bmt_pregen #(
     reg  [127:0] e2_c0_0, e2_c1_0, e2_ej0_0, e2_c0_1, e2_c1_1, e2_ej0_1;
     reg  [127:0] e3_c0_0, e3_c1_0, e3_ej0_0, e3_c0_1, e3_c1_1, e3_ej0_1;
     reg  [127:0] e4_c0_0, e4_c1_0, e4_ej0_0, e4_c0_1, e4_c1_1, e4_ej0_1;
+
+    assign gcm_h_s0 = h_s0;
+    assign gcm_h_s1 = h_s1;
 
     wire [127:0] tag_0 = mA0_y ^ mB0_y ^ lh_s0 ^ e4_ej0_0;
     wire [127:0] tag_1 = mA1_y ^ mB1_y ^ lh_s1 ^ e4_ej0_1;
@@ -322,8 +339,8 @@ module bmt_pregen #(
             // ---------------- boot ----------------
             case (boot)
                 B_WAIT_SEED: if (seeded_r) boot <= B_KB0;
-                B_KB0: begin kboot[127:64] <= rnd; boot <= B_KB1; end
-                B_KB1: begin
+                B_KB0: if (rnd_ok) begin kboot[127:64] <= rnd; boot <= B_KB1; end
+                B_KB1: if (rnd_ok) begin
                     kboot[63:0] <= rnd; aes0_use_kboot <= 1'b1;
                     bwait <= 2'd3; boot <= B_KSET;
                 end

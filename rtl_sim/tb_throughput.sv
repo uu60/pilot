@@ -45,6 +45,7 @@ module tb_throughput;
                        .MAC_KEY_S0(V_MAC0), .MAC_KEY_S1(V_MAC1)) dut (
         .clk(clk), .rst_n(rst_n),
         .seed_valid(seed_valid), .seed_data(seed_data),
+        .compat_mode(1'b0), .pend_timeout(16'd0), .pend_flush(1'b0),
         .s0_tdata(s_tdata[0]), .s0_tkeep(s_tkeep[0]), .s0_tlast(s_tlast[0]), .s0_tvalid(s_tvalid[0]), .s0_tready(s_tready[0]),
         .m0_tdata(m_tdata[0]), .m0_tkeep(m_tkeep[0]), .m0_tlast(m_tlast[0]), .m0_tvalid(m_tvalid[0]), .m0_tready(1'b1),
         .s1_tdata(s_tdata[1]), .s1_tkeep(s_tkeep[1]), .s1_tlast(s_tlast[1]), .s1_tvalid(s_tvalid[1]), .s1_tready(s_tready[1]),
@@ -54,7 +55,7 @@ module tb_throughput;
 
     // FSM state codes (pilot_switch_top state_t order)
     localparam S_IDLE = 0, S_INGEST = 1, S_PARSE = 2, S_BUILD_HDR = 3, S_COPY_EF = 4,
-               S_POP_BMT = 5, S_OUTPUT = 6, S_DONE = 7, S_AUTH = 9, S_RMAC = 10;
+               S_POP_BMT = 5, S_OUTPUT = 6, S_DONE = 7, S_AUTH = 9, S_WAIT_BMT = 10;
 
     integer now = 0;
     always @(posedge clk) now <= now + 1;
@@ -105,13 +106,12 @@ module tb_throughput;
     always @(posedge clk) if (rst_n && cur >= 0 && cur < NF) begin
         st_cyc[cur][dut.state] = st_cyc[cur][dut.state] + 1;
         // FIFO EMPTY (not the 1-cycle pop_inflight bubble every real pop has)
-        if (dut.state == S_POP_BMT && dut.bmt_idx < dut.req_bmt_count_raw
-            && !((dut.out_port == 2'd1) ? dut.pop_valid_s1 : dut.pop_valid_s0))
+        if (dut.state == S_POP_BMT && dut.pop_real_more && dut.pm_mode == 2'd1 && !dut.fifo_valid)
             pop_wait = pop_wait + 1;
         // an ingest beat accepted while a response is still being built/sent?
         for (q = 0; q < 2; q = q + 1)
             if (s_tvalid[q] && s_tready[q] &&
-                (dut.state == S_OUTPUT || dut.state == S_RMAC || dut.state == S_POP_BMT))
+                (dut.state == S_OUTPUT || dut.state == S_POP_BMT))
                 ovl_accepts = ovl_accepts + 1;
     end
 
@@ -151,10 +151,10 @@ module tb_throughput;
         begin
             tot = 0;
             for (s = 0; s < 16; s = s + 1) tot = tot + st_cyc[fi][s];
-            $display("  req %0d (srv %0d, %0d B): %0d cycles = IDLE %0d INGEST %0d PARSE %0d AUTH %0d BUILD_HDR %0d COPY_EF %0d POP_BMT %0d RMAC %0d OUTPUT %0d DONE %0d",
+            $display("  req %0d (srv %0d, %0d B): %0d cycles = IDLE %0d INGEST %0d PARSE %0d AUTH %0d BUILD_HDR %0d COPY_EF %0d POP_BMT %0d WAIT_BMT %0d OUTPUT %0d DONE %0d",
                 fi, f_port[fi], f_len[fi], tot, st_cyc[fi][S_IDLE], st_cyc[fi][S_INGEST],
                 st_cyc[fi][S_PARSE], st_cyc[fi][S_AUTH], st_cyc[fi][S_BUILD_HDR],
-                st_cyc[fi][S_COPY_EF], st_cyc[fi][S_POP_BMT], st_cyc[fi][S_RMAC],
+                st_cyc[fi][S_COPY_EF], st_cyc[fi][S_POP_BMT], st_cyc[fi][S_WAIT_BMT],
                 st_cyc[fi][S_OUTPUT], st_cyc[fi][S_DONE]);
         end
     endtask
@@ -225,7 +225,7 @@ module tb_throughput;
                      (200 * nreq * 32 / cyc), ((20000 * nreq * 32 / cyc) % 100));
         end
         $display("  cycles waiting on an EMPTY FIFO in S_POP_BMT: %0d (one real pop per cycle since step 4a)", pop_wait);
-        $display("  ingest beats accepted while a response was in POP_BMT/RMAC/OUTPUT: %0d", ovl_accepts);
+        $display("  ingest beats accepted while a response was in POP_BMT/OUTPUT: %0d", ovl_accepts);
         $display("  generator during phase B: %0d triples pushed in %0d cycles; FIFO counts at end s0=%0d s1=%0d",
                  n_push - n0, tB1 - tB0, dut.u_bmt.count_s0, dut.u_bmt.count_s1);
         $fclose(fd);

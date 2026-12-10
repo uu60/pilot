@@ -1,11 +1,13 @@
-// tb_onesided.sv -- the one-sided traffic case (STEP0_BASELINE.md "one
-// server alone can hang the switch") with the starvation guard.
-// Requests (throughput_ref.py gen 10 1 0000101111): 64 real triples each.
-// With both FIFOs full at the start, server 0's first two requests drain
-// server 1's FIFO; its next two can never be served (server 0's own FIFO is
-// full, so the generator is stopped) and must be DROPPED (starved_drops),
-// not hang the switch; server 1's request then drains server 0's FIFO, the
-// generator restarts, and service continues for both servers.
+// tb_onesided.sv -- one server running ahead of the other (v3, pairing by
+// (lane, tag)). Requests (throughput_ref.py gen 36 1 0*18 1*18): server 0
+// sends 18 requests (its m-th: lane 7 + m % 4, tag 0x100 + m), then server 1
+// sends its 18 with the same (lane, tag)s.
+//   server 0, m = 0..15   first of their pair: served, half parked (16 slots)
+//   server 0, m = 16, 17  no free slot: DROPPED (pend_full_drops), not hung
+//   server 1, m = 0..15   second of their pair: served from the slot
+//   server 1, m = 16, 17  their server-0 request was dropped, so they are
+//                         FIRST of a new pair: served, parked
+// The generator never stalls (every first request pops both FIFOs).
 // served.txt lists the served request indices for throughput_ref.py check.
 `timescale 1ns/1ps
 module tb_onesided;
@@ -27,6 +29,7 @@ module tb_onesided;
     pilot_switch_top #(.AES_KEY_S0(V_ENC0), .AES_KEY_S1(V_ENC1),
                        .MAC_KEY_S0(V_MAC0), .MAC_KEY_S1(V_MAC1)) dut (
         .clk(clk), .rst_n(rst_n), .seed_valid(seed_valid), .seed_data(seed_data),
+        .compat_mode(1'b0), .pend_timeout(16'd0), .pend_flush(1'b0),
         .s0_tdata(s_tdata[0]), .s0_tkeep(s_tkeep[0]), .s0_tlast(s_tlast[0]), .s0_tvalid(s_tvalid[0]), .s0_tready(s_tready[0]),
         .m0_tdata(m_tdata[0]), .m0_tkeep(m_tkeep[0]), .m0_tlast(m_tlast[0]), .m0_tvalid(m_tvalid[0]), .m0_tready(1'b1),
         .s1_tdata(s_tdata[1]), .s1_tkeep(s_tkeep[1]), .s1_tlast(s_tlast[1]), .s1_tvalid(s_tvalid[1]), .s1_tready(s_tready[1]),
@@ -68,11 +71,8 @@ module tb_onesided;
         end
     endtask
 
-    integer i, r0, d0, cyc, errors = 0;
-    integer exp_served [0:9];
+    integer i, r0, d0, cyc, errors = 0, exp;
     initial begin
-        exp_served[0]=1; exp_served[1]=1; exp_served[2]=0; exp_served[3]=0; exp_served[4]=1;
-        exp_served[5]=1; exp_served[6]=1; exp_served[7]=1; exp_served[8]=1; exp_served[9]=1;
         load_frames;
         fd = $fopen("throughput_responses.txt", "w");
         fs = $fopen("served.txt", "w");
@@ -81,23 +81,25 @@ module tb_onesided;
         @(negedge clk); seed_valid = 1; @(negedge clk); seed_valid = 0;
         while (!(dut.tag_ready && dut.u_bmt.count_s0 == 128 && dut.u_bmt.count_s1 == 128)) @(negedge clk);
         for (i = 0; i < NF; i = i + 1) begin
-            r0 = n_resp; d0 = dut.starved_drops;
+            exp = !(i == 16 || i == 17);
+            r0 = n_resp; d0 = dut.pend_full_drops;
             send(i);
             cyc = 0;
             while (cyc < 100000 && !(n_resp == r0 + 1 && dut.state == 0)
-                   && !(dut.starved_drops != d0 && dut.state == 0)) begin
+                   && !(dut.pend_full_drops != d0 && dut.state == 0)) begin
                 @(negedge clk); cyc = cyc + 1;
             end
-            $display("req %0d from s%0d: %s after %0d cycles (FIFOs s0=%0d s1=%0d, starved_drops=%0d)",
-                     i, f_port[i], (n_resp == r0 + 1) ? "SERVED " : (dut.starved_drops != d0) ? "STARVED" : "STUCK  ",
-                     cyc, dut.u_bmt.count_s0, dut.u_bmt.count_s1, dut.starved_drops);
+            $display("req %0d from s%0d: %s after %0d cycles (FIFOs s0=%0d s1=%0d, slots in use %0d, pend_full_drops=%0d)",
+                     i, f_port[i], (n_resp == r0 + 1) ? "SERVED " : (dut.pend_full_drops != d0) ? "DROPPED" : "STUCK  ",
+                     cyc, dut.u_bmt.count_s0, dut.u_bmt.count_s1, $countones(dut.ps_v), dut.pend_full_drops);
             if (n_resp == r0 + 1) $fwrite(fs, "%0d ", i);
-            if ((n_resp == r0 + 1) != exp_served[i] || cyc >= 100000) begin
+            if ((n_resp == r0 + 1) != exp || cyc >= 100000) begin
                 errors = errors + 1; $display("FAIL: request %0d", i);
             end
         end
+        if ($countones(dut.ps_v) != 2) begin errors = errors + 1; $display("FAIL: %0d slots left, expected 2", $countones(dut.ps_v)); end
         $fclose(fd); $fclose(fs);
-        if (errors == 0) $display("DONE: one-sided traffic handled, %0d responses, %0d starved drops", n_resp, dut.starved_drops);
+        if (errors == 0) $display("DONE: one-sided traffic handled, %0d responses, %0d dropped for a full table", n_resp, dut.pend_full_drops);
         else             $display("FAILED: %0d", errors);
         $finish;
     end

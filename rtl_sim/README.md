@@ -38,7 +38,9 @@ rewrites one enum `?:` line as the equivalent `if`/`else`. Generated files
 |---|---|---|---|
 | `run_protocol.sh` | `test_protocol_v2.py` | The Python protocol model: RFC 8452 POLYVAL and AES-GCM-SIV test vectors, tags, replay rules, IV uniqueness across reboots | `PASS` |
 | `run_tag.sh` | `tb_siv_tag.sv` + `tag_ref.py` | The tag engine `pilot_siv_tag` alone, against the RFC 8452 reference. Frames from all 4 keys, with and without a gap after every beat. | `PASS: 332 frames, tag latency 18 cycles after the last beat` |
-| `run_system.sh` | `tb_system.sv` + `system_ref.py` | Whole switch, see "System test" below | `PASS: 7 frames` and `PASS: 4 responses; 32 triple shares decrypted; 16 triples …` |
+| `run_system.sh` | `tb_system.sv` + `system_ref.py` | Whole switch, see "System test" below. `BUNDLE=24 bash run_system.sh` runs the U55C kernel configuration. | `PASS: 13 frames` and `PASS: 8 responses; 40 triple shares decrypted; 16 triples …` |
+| `run_compat.sh` | `tb_compat.sv` + `compat_ref.py` | Software-compatible mode: 16 frames as the C++ runtime sends them (unprovisioned, pairs with odd counts, count above the bundle, payload at the limit, count 0, a duplicate). Every response must equal `PilotPacket::encodeEnvelope` byte for byte, every entry must pass BmtCrypto's AES-GCM decryption with AAD (the `cryptography` package, required here) and fail under the other key. | `PASS: 16 frames …` and `PASS: 14 responses identical to the runtime's envelopes …` |
+| `run_forward.sh` | `tb_forward.sv` | Plain forwarding between the three ports, all sizes, fairness | `PASS: forwarding` |
 | `run_throughput.sh [N]` | `tb_throughput.sv` + `throughput_ref.py` | 4 isolated requests, then N−4 back-to-back requests alternating servers, 64 real triples each. Measures cycles per request. | `PASS: N responses; …` plus the `SUSTAINED` line |
 | `run_onesided.sh` | `tb_onesided.sv` + `throughput_ref.py` | One server requesting alone. Requests that can't be served (the generator is stopped) are dropped, not hung on, and service resumes for both servers. | `PASS` |
 
@@ -47,7 +49,10 @@ rewrites one enum `?:` line as the equivalent `if`/`else`. Generated files
 2. the seed is delivered; the bench checks the key wiring;
 3. 4 valid requests from both servers: each answered on the other server's port;
 4. a request with a wrong tag key: dropped;
-5. a replayed request: dropped.
+5. a replayed request: dropped;
+6. a duplicate of a pending request: dropped; a request with count 0;
+7. the SEQ window: SEQ 4 then SEQ 3 from one server (reordered on the
+   link): both served; SEQ 3 again: dropped.
 
 It also checks the drop counters and the final SEQ/RSEQ values.
 
@@ -109,7 +114,8 @@ cycles, more than the switch's own 125. So the generator sets the steady rate.
 
 | File | Role |
 |---|---|
-| `tb_system.sv`, `tb_throughput.sv`, `tb_onesided.sv`, `tb_siv_tag.sv` | Testbenches |
+| `tb_system.sv`, `tb_compat.sv`, `tb_throughput.sv`, `tb_onesided.sv`, `tb_forward.sv`, `tb_siv_tag.sv` | Testbenches |
+| `compat_ref.py` | The C++ runtime's frames and BmtCrypto, for `tb_compat` and the U55C hardware test |
 | `system_ref.py` | Test servers and keys; frames for `tb_system`; response checker |
 | `throughput_ref.py` | Request streams for the throughput and one-sided tests; checker |
 | `tag_ref.py` | Tag-engine test vectors |

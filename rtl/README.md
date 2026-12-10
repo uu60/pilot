@@ -22,7 +22,7 @@ pilot_switch_top                 pilot_switch_top.sv  ports, word-RAM buffers, p
  │   ├─ u_aes  aes128_pipe_kt      aes128_pipe_kt.v     AES-128, key pipelined with the data
  │   └─ 5 x    bmt_gfmul2          bmt_gfmul2.v         2-stage GF(2^128) multiplier
  └─ u_bmt  bmt_pregen             bmt_pregen.v         streaming triple generator + 2 FIFOs
-     ├─ u_prng  prng_xoshiro256pp  prng_xoshiro256pp.sv 64 bits per cycle
+     ├─ u_prng  drbg_aes_ctr       drbg_aes_ctr.v       AES-128-CTR random source, 64 bits per cycle
      ├─ u_aes0  aes128_pipe_kt     aes128_pipe_kt.v     AES pipeline, server 0 key (+ boot key)
      ├─ u_aes1  aes128_encrypt_pipeline_fpga            AES pipeline, server 1 key
      │                             aes128_round_fpga.v
@@ -48,6 +48,7 @@ pilot_pkg                         pilot_pkg.sv         constants, header layout
 | `AES_KEY_S0`, `AES_KEY_S1` | placeholders | Per-server AES-128 keys for the triple shares. Must differ (elaboration stops otherwise). |
 | `MAC_KEY_S0`, `MAC_KEY_S1` | placeholders | Per-server 256-bit tag keys. Bits [255:128] are K_req (request tags), bits [127:0] are K_rsp (response tags). |
 | `SEED_GATE` | 1 | 1: serve nothing and generate nothing until a seed arrives. 0: start from a fixed seed (testing only). |
+| `MAX_RESP_BYTES` | `MAX_FRAME_BYTES` | Longest response the switch may send; it fixes the largest request payload. The U55C kernel uses 1514 (BMT_BUNDLE_SIZE 24) because the servers' DPUs drop longer frames. |
 
 **The key defaults are placeholders.** Set real keys as generics at
 integration, and keep them out of version control. Each server must be given
@@ -62,6 +63,10 @@ its key pair out of band.
 | `s0_*` / `m0_*` | Server 0: AXI-Stream in (`tdata`, `tkeep`, `tlast`, `tvalid`, `tready`) and out |
 | `s1_*` / `m1_*` | Server 1: in and out |
 | `s2_*` / `m2_*` | Client: in and out |
+| `compat_mode` | 1 = software-compatible mode, 0 = v2 secure mode (see "Two modes"). Sampled at the start of each frame; change it only while the servers are quiet. |
+| `pend_timeout[15:0]` | Pending-slot timeout in ticks of 2^14 cycles; 0 = never evict (default). |
+| `pend_flush` | One-cycle pulse: free every pending slot. |
+| `stats[32*15-1:0]` | Status words: auth, replay, unprovisioned, oversize, malformed, runt, pend_full, dup drops; last_seq_s0/1; resp_seq_s0/1; flags (bit 3 = mode of the last request); FIFO counts; pend evictions |
 
 **Ingress requirement** (what an Ethernet MAC's AXI-Stream normally gives):
 - every beat except the last is full (all 64 bytes kept);
@@ -86,7 +91,10 @@ the other with the request flag and magic. A request is served only if all
 of these hold:
 - the switch has been seeded;
 - its **TAG** verifies, using the sender's K_req;
-- its SEQ (bytes 42..45) is above the last SEQ accepted from that server;
+- its SEQ (bytes 42..45) passes that server's 64-entry anti-replay window:
+  above the highest SEQ seen (the window slides), or up to 63 below it and
+  not seen before. The links reorder a few frames (about 1.6% through the
+  servers' BlueField-2 DPUs), which a strict "SEQ > last" rule dropped;
 - its sizes are consistent.
 
 Otherwise it is dropped silently and counted.
@@ -103,7 +111,33 @@ containing:
 the generator can't refill (its FIFOs are paired). Such requests are dropped
 (`starved_drops`) instead of hanging the switch.
 
+**Pending slots.** The first request of a (lane, tag) pair parks its
+triples' other halves in one of 16 slots until the peer's request arrives.
+A second request for a pending (lane, tag) from the same server is dropped
+(`dup`). With `pend_timeout` nonzero, a slot older than the timeout is freed
+(`evictions`); this is off by default, because evicting a slot whose peer is
+merely slow gives the two servers mismatched triples. `pend_flush` frees all
+slots at once (e.g. after a server restarts).
+
 **Everything else** is forwarded unchanged to the port its receiver rank names.
+
+## Two modes
+
+| | v2 secure mode (`compat_mode` = 0) | Software-compatible mode (`compat_mode` = 1) |
+|---|---|---|
+| Frames | v2 PILOT header with SEQ/RSEQ, request TAG, response RTAG | Exactly the C++ runtime's (`runtime/comm`): PilotWireMessageCodec v1 header, PilotPacket request / envelope, EtherType 0x88B5 |
+| Request authentication | AES-GCM-SIV TAG under K_req, SEQ window | None (as the software switch) |
+| Triple entries | AES-128-GCM, no AAD, IV = P_sw ‖ counter | BmtCrypto: AES-128-GCM, AAD = u32 {1, dst, lane, tag, idx, P} ‖ payload words, so the runtime's `BmtCrypto::decrypt` accepts them |
+| Response | header, payload, BMT_BUNDLE_SIZE entries (padded), RTAG | PilotPacket envelope: sender = requester, receiver = peer, only the real entries, trailer packed in 8-byte words |
+| Pairing | (lane, tag); the first request fixes the count | Same (SoftwareBmtEngine) |
+| Duplicate while pending | dropped | dropped. **Differs from the software engine**, which serves it again. |
+
+In compat mode the GCM tag with AAD is derived from the no-AAD tag the
+generator already made: GHASH is linear, so tag(idx) = tag_noAAD ⊕ Base ⊕
+{idx, 0}·H^(a+2), where Base is the GHASH of the AAD with idx = 0 and the
+length block, and a is the number of AAD blocks. A small engine (two
+`bmt_gfmul2`) computes Base and the H powers per request while the frame is
+in AUTH: about 21–30 cycles for small payloads, 80 for 18 payload words.
 
 | Cryptography | Algorithm |
 |---|---|

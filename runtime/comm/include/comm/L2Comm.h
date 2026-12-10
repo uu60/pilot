@@ -5,9 +5,11 @@
 #include "comm/message/MessageInbox.h"
 #include "comm/protocol/PilotMessage.h"
 
+#include <array>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 class L2Comm final : public Comm {
 public:
@@ -48,6 +50,10 @@ private:
 
     void sendMessage(const PilotMessage &message);
     void receiveLoop();
+    // client <-> server over TCP (Conf::L2_CLIENT_TCP_PORT != 0)
+    bool clientOverTcp(const PilotMessage &message) const;
+    void openClientLinks();
+    void clientLinkLoop(int fd);
 
     int _rank = 0;
     int _fd = -1;
@@ -55,6 +61,10 @@ private:
     MessageInbox _inbox;
     std::mutex _sendMutex;
     std::thread _receiveThread;
+    bool _clientTcp = false;
+    std::array<int, 3> _linkFd{-1, -1, -1};     // TCP link to rank r (client: servers; server: client)
+    std::mutex _linkMutex;
+    std::vector<std::thread> _linkThreads;
     bool _finalized = false;
 };
 

@@ -3,7 +3,9 @@
 (HANDOFF_25G.md step 0). Same servers and keys as system_ref.py.
 
   python3 throughput_ref.py gen [N] [P]   writes throughput_frames.vh:
-        N requests (default 16), alternating server 0 / server 1, each asking
+        N requests (default 16), alternating server 0 / server 1 (the m-th
+        request of each server shares lane 7 + m % 4 and tag 0x100 + m, so
+        the two form a pair, as the software switch pairs them), each asking
         for BMT_BUNDLE_SIZE = 64 REAL triples (bmt_count = 64, so every entry
         of the trailer is a real FIFO pop, none is padding), P payload words
         (default 1: response = 102 + 8 + 64*52 + 16 = 3,454 bytes), SEQ
@@ -11,8 +13,8 @@
   python3 throughput_ref.py check         verifies throughput_responses.txt
         as the destination servers would: RTAG, RSEQ = 1, 2, ..., length,
         every one of the 64 entries GCM-authenticates with the destination's
-        key, no IV repeats, and entry k of server 0's stream with entry k of
-        server 1's forms a triple with c = a & b.
+        key, no IV repeats, and the two responses of each (lane, tag) carry
+        the two halves of the same triples (entry k with entry k: c = a & b).
 """
 import hmac, hashlib, struct, sys
 from system_ref import srv, BUNDLE, ENTRY
@@ -27,9 +29,10 @@ def frames(n, p, pattern=None):
     out, seq = [], [0, 0]
     for k in range(n):
         s = int(pattern[k]) if pattern else k % 2
+        m = seq[s]                      # this server's m-th request
         seq[s] += 1
         pl = [PL[i % len(PL)] ^ k for i in range(p)]
-        b = build_request(s, 1 - s, 0x100 + k, 7, BUNDLE, pl, seq[s], srv[s].mac)
+        b = build_request(s, 1 - s, 0x100 + m, 7 + m % 4, BUNDLE, pl, seq[s], srv[s].mac)
         out.append((s, b, pl))
     return out
 
@@ -70,7 +73,7 @@ def check():
             bad.append(m)
             if len(bad) < 20: print("FAIL:", m)
     chk(len(resp) == n, f"{len(resp)} responses, expected {n}")
-    shares, ivs, last = {0: [], 1: []}, set(), {0: 0, 1: 0}
+    shares, ivs, last = {}, set(), {0: 0, 1: 0}
     for k, ((port, hx), (rport, req, pl)) in enumerate(zip(resp, want)):
         port, fr = int(port), bytes.fromhex(hx)
         dst = 1 - rport
@@ -89,6 +92,8 @@ def check():
         chk(fr[102:102 + 8 * len(pl)] == b"".join(struct.pack(">Q", w) for w in pl),
             f"response {k}: payload copy")
         tr = fr[102 + 8 * len(pl):L]
+        key = (fr[94:102], fr[26:30], dst)       # (lane, tag) echoed in the response
+        shares.setdefault(key, [])
         for e_i in range(BUNDLE):
             e = tr[ENTRY * e_i:ENTRY * (e_i + 1)]
             iv, ct, tg = e[:12], e[12:36], e[36:52]
@@ -97,15 +102,21 @@ def check():
             pt = gcm_decrypt(me.enc, iv, ct, tg)
             chk(pt is not None, f"response {k}: entry {e_i} fails GCM with server {dst}'s key")
             if pt is not None:
-                shares[dst].append(struct.unpack(">QQQ", pt))
-    npair = min(len(shares[0]), len(shares[1]))
-    for t in range(npair):
-        (a0, b0, c0), (a1, b1, c1) = shares[0][t], shares[1][t]
-        chk((c0 ^ c1) == (a0 ^ a1) & (b0 ^ b1), f"triple {t}: c != a & b")
+                shares[key].append(struct.unpack(">QQQ", pt))
+    npair = 0
+    for (ln, tg, d), sh0 in shares.items():
+        if d != 0 or (ln, tg, 1) not in shares:
+            continue
+        sh1 = shares[(ln, tg, 1)]
+        chk(len(sh0) == len(sh1), f"lane/tag {ln.hex()}/{tg.hex()}: {len(sh0)} vs {len(sh1)} entries")
+        for t in range(min(len(sh0), len(sh1))):
+            (a0, b0, c0), (a1, b1, c1) = sh0[t], sh1[t]
+            chk((c0 ^ c1) == (a0 ^ a1) & (b0 ^ b1), f"lane/tag {ln.hex()}/{tg.hex()} triple {t}: c != a & b")
+            npair += 1
     ok = not bad and len(resp) == n
     print(("PASS" if ok else "FAIL") +
           f": {len(resp)} responses; {sum(map(len, shares.values()))} triple shares decrypted;"
-          f" {npair} triples with c = a & b across the two servers")
+          f" {npair} triples with c = a & b across the two servers (paired by lane, tag)")
     return ok
 
 if __name__ == "__main__":
