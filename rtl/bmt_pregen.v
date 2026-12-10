@@ -1,26 +1,51 @@
 `timescale 1ns / 1ps
 // ============================================================================
-// bmt_pregen.v — Background BMT share pre-generator with AES-GCM encryption
+// bmt_pregen.v — Beaver-triple generator, STREAMING version (25G step 2,
+//                PROTOCOL_v2.md). Same ports and FIFO entry format as v1.
 //
-// Continuously generates Beaver Multiplication Triples, splits them into
-// XOR shares, encrypts each server's shares with that server's AES-GCM key,
-// and stores the results in per-server FIFOs. The packet FSM pops entries
-// from these FIFOs when building envelopes.
+// Generates Beaver triples (a, b, c = a & b), splits them into XOR shares,
+// encrypts each server's share with AES-128-GCM under that server's key and
+// pushes one 52-byte entry per server into per-server FIFOs, which the
+// switch pops when it builds a response.
 //
-// Each FIFO entry contains:
-//   - iv       [95:0]   (12 bytes)
-//   - ct0      [127:0]  (16 bytes — encrypted a,b)
-//   - ct1      [127:0]  (16 bytes — upper 64 bits = encrypted c, lower 64 = 0)
-//   - tag      [127:0]  (16 bytes)
-//   Total: 52 bytes per encrypted triple
+// Entry (per server, per triple):
+//   iv  [95:0]  = P_sw (48, per boot) || ctr (48, 0, 1, 2, ...)   PROTOCOL_v2 5
+//   ct0 [127:0] = {a_share, b_share} ^ E_K(IV || 2)
+//   ct1 [127:0] = ({c_share, 64'h0} ^ E_K(IV || 3)) & upper-64 mask
+//   tag [127:0] = GHASH_H(ct0, ct1, len) ^ E_K(IV || 1)
 //
-// The plaintext layout for each triple:
-//   blk0 = {a_share[63:0], b_share[63:0]}  (16 bytes)
-//   blk1 = {c_share[63:0], 64'h0}          (8 bytes + pad)
+// PIPELINE (one triple per 5 cycles; v1: 77):
+//   draw   5 PRNG draws, one per cycle: a, b, s0_a, s0_b, s0_c
+//          (s1 = s0 ^ (a, b, c)); v1 also drew 4 IV words.
+//   inject 3 blocks per server into two AES pipelines, one per key
+//          (u_aes0 = key_s0, u_aes1 = key_s1): IV||1, IV||2, IV||3
+//   aes    11-stage pipelines; outputs E(J0), KS0, KS1 on 3 cycles
+//   ghash  GHASH(C0, C1, L) = C0*H^3 ^ C1*H^2 ^ L*H, with H^2, H^3 and
+//          L*H computed once at boot: 2 multiplies per server per triple,
+//          on 2 multipliers per server (bmt_gfmul2.v: 2-stage,
+//          gf_pmul_128 + gf_reduce_128)
+//   push   both FIFOs in the same cycle (pairing: entry k of each stream
+//          is the same triple)
+//
+// BOOT (once per reset, after the seed): K_boot = two PRNG draws (never
+// output); P_sw = AES(K_boot, 0)[127:80] (on u_aes0, key switched);
+// H_i = AES(key_si, 0); H_i^2, H_i^3, L*H_i. Then generation starts.
+//
+// FLOW CONTROL: a triple is started only if both FIFOs have room for it and
+// for every triple already in flight (credit counter `inflight`), so a push
+// always has room and the two FIFOs are always pushed together (the v1
+// any_full rule, kept for a pipeline). No push is ever dropped.
+//
+// Seed gate, FIFO pop interface and FIFO_DEPTH: unchanged from v1.
 // ============================================================================
 
 module bmt_pregen #(
-    parameter FIFO_DEPTH = 128   // entries per server
+    parameter FIFO_DEPTH = 128,  // entries per server
+    // FORMAL ONLY: start in the run phase with ARBITRARY (but consistent, see
+    // formal/step2/pregen) boot constants, so the triple datapath is proven
+    // without unrolling the boot; the boot itself is proven separately.
+    // Always 0 in the design.
+    parameter FORMAL_SKIP_BOOT = 0
 ) (
     input  wire         clk,
     input  wire         rst_n,
@@ -32,8 +57,7 @@ module bmt_pregen #(
     // PRNG seed -- REQUIRED once per reset before any triple is generated.
     //   The first seed_valid with nonzero seed_data after reset loads the
     //   PRNG and raises `seeded`; every later seed_valid is ignored until the
-    //   next reset. An all-zero seed is ignored (all-zero is a fixed point of
-    //   xoshiro256++: every draw would be 0).
+    //   next reset. An all-zero seed is ignored.
     input  wire         seed_valid,
     input  wire [255:0] seed_data,
     output wire         seeded,
@@ -61,24 +85,22 @@ module bmt_pregen #(
 
     localparam CNTW = $clog2(FIFO_DEPTH) + 1;
     localparam PTRW = $clog2(FIFO_DEPTH);
+    localparam [127:0] MASK_8B   = {64'hFFFF_FFFF_FFFF_FFFF, 64'h0};
+    localparam [127:0] LEN_BLOCK = {64'h0, 64'd192};          // 0 AAD, 24 B
+    localparam [47:0]  CTR_LAST  = 48'hFFFF_FFFF_FFFE;        // never wraps
+
+`ifdef PREGEN_PROPS
+    (* anyconst *) reg [47:0]  fz_psw;
+    (* anyconst *) reg [127:0] fz_h0, fz_h1, fz_h20, fz_h21, fz_h30, fz_h31, fz_l0, fz_l1;
+`else
+    wire [47:0]  fz_psw = 48'b0;
+    wire [127:0] fz_h0 = 128'b0, fz_h1 = 128'b0, fz_h20 = 128'b0, fz_h21 = 128'b0,
+                 fz_h30 = 128'b0, fz_h31 = 128'b0, fz_l0 = 128'b0, fz_l1 = 128'b0;
+`endif
 
     // =========================================================================
-    // PRNG (xoshiro256++ — 64 bits per advance)
+    // PRNG and seed gate (as v1)
     // =========================================================================
-    reg         prng_advance;
-    wire [63:0] prng_out;
-
-    // SEED GATE.
-    //
-    // The PRNG resets to fixed constants and the AES keys are fixed, so
-    // without a fresh seed every reset would regenerate the same triples and
-    // the same GCM IVs under the same keys: nonce reuse across boots, and
-    // triple reuse across sessions. Generation is therefore held in G_IDLE
-    // until a seed has been loaded.
-    //
-    // Exactly one load per reset. A seed_valid held high, or pulsed again
-    // mid-triple, would otherwise reload the PRNG while draws are being
-    // taken and hand out the same value more than once.
     reg  seeded_r;
     wire prng_seed_load = seed_valid && (seed_data != 256'b0) && !seeded_r;
     assign seeded = seeded_r;
@@ -87,44 +109,62 @@ module bmt_pregen #(
         if (!rst_n)              seeded_r <= 1'b0;
         else if (prng_seed_load) seeded_r <= 1'b1;
 
+    // A draw is rnd in a cycle with prng_adv high; the state then steps.
+    wire        prng_adv;
+    wire [63:0] rnd;
+
     prng_xoshiro256pp u_prng (
         .clk       (clk),
         .rst_n     (rst_n),
         .seed_valid(prng_seed_load),
         .seed_data (seed_data),
-        .advance   (prng_advance),
-        .rnd_out   (prng_out)
+        .advance   (prng_adv),
+        .rnd_out   (rnd)
     );
 
     // =========================================================================
-    // AES-GCM encrypt instance (shared, time-multiplexed between servers)
+    // AES pipelines (one per server key). u_aes0's key is switched to K_boot
+    // once at boot, for P_sw.
     // =========================================================================
-    reg          gcm_start;
-    reg  [127:0] gcm_key;
-    reg  [95:0]  gcm_iv;
-    reg  [127:0] gcm_blk0, gcm_blk1;
-    wire [127:0] gcm_ct0, gcm_ct1;
-    wire [127:0] gcm_tag;
-    wire         gcm_done;
+    reg          aes0_use_kboot;
+    reg  [127:0] kboot;
+    wire [127:0] aes0_key = aes0_use_kboot ? kboot : key_s0;
 
-    aes_gcm_encrypt_24b u_gcm (
-        .clk    (clk),
-        .rst_n  (rst_n),
-        .start  (gcm_start),
-        .key    (gcm_key),
-        .iv     (gcm_iv),
-        .blk0   (gcm_blk0),
-        .blk1   (gcm_blk1),
-        .ct0    (gcm_ct0),
-        .ct1    (gcm_ct1),
-        .tag_out(gcm_tag),
-        .done   (gcm_done)
-    );
+    reg  [127:0] aes_in0, aes_in1;
+    reg          aes_vin;
+    wire [127:0] aes_out0, aes_out1;
+    wire         aes_vout0, aes_vout1;
+
+    // u_aes0: key-pipelined AES (aes128_pipe_kt): its key changes at boot
+    // (K_boot, then key_s0); the vendor pipeline's combinational key expansion
+    // would be a 49-LUT-level live path there. u_aes1's key is a constant
+    // parameter, which synthesis folds, so it keeps the vendor pipeline.
+    aes128_pipe_kt u_aes0 (
+        .clk(clk), .rst_n(rst_n), .enable(1'b1),
+        .plaintext(aes_in0), .key(aes0_key), .valid_in(aes_vin),
+        .ciphertext(aes_out0), .valid_out(aes_vout0));
+
+    aes128_encrypt_pipeline_fpga u_aes1 (
+        .clk(clk), .rst_n(rst_n), .enable(1'b1),
+        .plaintext(aes_in1), .key(key_s1), .valid_in(aes_vin),
+        .ciphertext(aes_out1), .valid_out(aes_vout1));
 
     // =========================================================================
-    // Per-server FIFOs (register-based)
+    // GF(2^128) multipliers, 2 per server (GHASH convention).
+    //   Operand registers loaded at the end of cycle k -> result y valid
+    //   from cycle k+3 (bmt_gfmul2: product register, then result register).
     // =========================================================================
-    // Server 0
+    reg  [127:0] mA0_a, mA0_b, mB0_a, mB0_b, mA1_a, mA1_b, mB1_a, mB1_b;
+    wire [127:0] mA0_y, mB0_y, mA1_y, mB1_y;
+
+    bmt_gfmul2 u_mA0 (.clk(clk), .a(mA0_a), .b(mA0_b), .y(mA0_y));
+    bmt_gfmul2 u_mB0 (.clk(clk), .a(mB0_a), .b(mB0_b), .y(mB0_y));
+    bmt_gfmul2 u_mA1 (.clk(clk), .a(mA1_a), .b(mA1_b), .y(mA1_y));
+    bmt_gfmul2 u_mB1 (.clk(clk), .a(mB1_a), .b(mB1_b), .y(mB1_y));
+
+    // =========================================================================
+    // Per-server FIFOs (register-based, as v1)
+    // =========================================================================
     reg [95:0]  fifo_iv_s0  [0:FIFO_DEPTH-1];
     reg [127:0] fifo_ct0_s0 [0:FIFO_DEPTH-1];
     reg [127:0] fifo_ct1_s0 [0:FIFO_DEPTH-1];
@@ -132,7 +172,6 @@ module bmt_pregen #(
     reg [PTRW-1:0] wr_ptr_s0, rd_ptr_s0;
     reg [CNTW-1:0] count_s0;
 
-    // Server 1
     reg [95:0]  fifo_iv_s1  [0:FIFO_DEPTH-1];
     reg [127:0] fifo_ct0_s1 [0:FIFO_DEPTH-1];
     reg [127:0] fifo_ct1_s1 [0:FIFO_DEPTH-1];
@@ -143,7 +182,6 @@ module bmt_pregen #(
     assign fifo_count_s0 = count_s0;
     assign fifo_count_s1 = count_s1;
 
-    // Pop outputs (head of FIFO)
     assign pop_iv_s0  = fifo_iv_s0[rd_ptr_s0];
     assign pop_ct0_s0 = fifo_ct0_s0[rd_ptr_s0];
     assign pop_ct1_s0 = fifo_ct1_s0[rd_ptr_s0];
@@ -156,286 +194,279 @@ module bmt_pregen #(
     assign pop_tag_s1 = fifo_tag_s1[rd_ptr_s1];
     assign pop_valid_s1 = (count_s1 != 0);
 
-    // =========================================================================
-    // Generation FSM
-    // =========================================================================
-    localparam [3:0]
-        G_IDLE     = 4'd0,
-        G_DRAW_A   = 4'd1,
-        G_DRAW_B   = 4'd2,
-        G_DRAW_S0A = 4'd3,
-        G_DRAW_S0B = 4'd4,
-        G_DRAW_S0C = 4'd5,
-        G_DRAW_IV0 = 4'd6,  // IV for server 0 (96 bits = 1.5 draws, use 2)
-        G_DRAW_IV1 = 4'd7,
-        G_ENC_S0   = 4'd8,  // encrypt server 0's share
-        G_WAIT_S0  = 4'd9,
-        G_DRAW_IV2 = 4'd10, // IV for server 1
-        G_DRAW_IV3 = 4'd11,
-        G_ENC_S1   = 4'd12,
-        G_WAIT_S1  = 4'd13,
-        G_PUSH     = 4'd14;
-
-    reg [3:0] gen_state;
-
-    // Generated values
-    reg [63:0] gen_a, gen_b, gen_c;
-    reg [63:0] s0_a, s0_b, s0_c;
-    reg [63:0] s1_a, s1_b, s1_c;
-    reg [95:0] iv_for_s0, iv_for_s1;
-
-    // Encrypted results (captured from GCM output)
-    reg [95:0]  enc_iv_s0;
-    reg [127:0] enc_ct0_s0, enc_ct1_s0, enc_tag_s0;
-    reg [95:0]  enc_iv_s1;
-    reg [127:0] enc_ct0_s1, enc_ct1_s1, enc_tag_s1;
-
-    // Both FIFOs full? Retained: exported/observed elsewhere and used by the
-    // formal properties. NOT used to gate generation any more -- see any_full.
+    // Kept for observability (v1 names).
     wire both_full = (count_s0 == FIFO_DEPTH) && (count_s1 == FIFO_DEPTH);
-
-    // EITHER FIFO full. Generation must stall on this, not on both_full.
-    //
-    // both_full was an AND, so whenever the two servers drained at different
-    // rates the generator kept running with one FIFO already at FIFO_DEPTH.
-    // At G_PUSH that side's write guard was false, so its half of the triple
-    // was silently discarded while the other half was enqueued -- the two
-    // queues then differ by one entry for ever after, and s0_a ^ s1_a != a
-    // for every subsequent AND gate, with no error indication anywhere.
-    //
-    // Stalling on any_full is sound: no push occurs between G_IDLE and
-    // G_PUSH, so both counts can only decrease over those cycles. If neither
-    // is full at the G_IDLE check, neither can be full at G_PUSH, and both
-    // write guards are guaranteed true.
     wire any_full  = (count_s0 == FIFO_DEPTH) || (count_s1 == FIFO_DEPTH);
 
     // =========================================================================
-    // Main generation loop
+    // Boot sequence
     // =========================================================================
+    localparam [3:0]
+        B_WAIT_SEED = 4'd0,  // until seeded_r
+        B_KB0       = 4'd1,  // draw K_boot[127:64]
+        B_KB1       = 4'd2,  // draw K_boot[63:0]
+        B_KSET      = 4'd3,  // u_aes0 key = K_boot; let round keys settle
+        B_SEND0     = 4'd4,  // u_aes0(K_boot, 0) -> P_sw ; u_aes1(key_s1, 0) -> H1
+        B_WAIT0     = 4'd5,
+        B_KRESET    = 4'd6,  // u_aes0 key = key_s0; settle
+        B_SEND1     = 4'd7,  // u_aes0(key_s0, 0) -> H0
+        B_WAIT1     = 4'd8,
+        B_SQ        = 4'd9,  // issue H*H and L*H
+        B_SQW       = 4'd10,
+        B_CUBE      = 4'd11, // issue H^2*H
+        B_CUBEW     = 4'd12,
+        B_RUN       = 4'd13; // generation enabled
+
+    reg [3:0]   boot;
+    reg [1:0]   bwait;
+    reg [47:0]  p_sw;
+    reg [127:0] h_s0, h_s1, h2_s0, h2_s1, h3_s0, h3_s1, lh_s0, lh_s1;
+    wire        run = (boot == B_RUN);
+
+    // =========================================================================
+    // Draw stage: 5 draws per triple
+    // =========================================================================
+    reg  [2:0]  dcnt;                 // index of the next draw
+    reg         drawing;              // inside a triple's draws (dcnt 1..4)
+    reg  [63:0] d_a, d_b, d_s0a, d_s0b;
+    reg  [47:0] ctr;
+    reg  [3:0]  inflight;             // triples started, not yet pushed
+
+    // room for one more triple in BOTH FIFOs, counting those in flight
+    wire [CNTW+3:0] need0 = count_s0 + inflight;
+    wire [CNTW+3:0] need1 = count_s1 + inflight;
+    wire room = (need0 < FIFO_DEPTH) && (need1 < FIFO_DEPTH);
+    wire start_triple = run && seeded_r && !drawing && room && (ctr != CTR_LAST);
+    wire draw_now     = start_triple || drawing;
+
+    // the PRNG steps on every boot draw and every triple draw
+    assign prng_adv = draw_now || (boot == B_KB0) || (boot == B_KB1);
+
+    // triple complete (5th draw, s0_c = rnd) this cycle
+    wire        t_done = drawing && (dcnt == 3'd4);
+    wire [63:0] t_c    = d_a & d_b;
+
+    // =========================================================================
+    // Injection and in-flight plaintext queue
+    // =========================================================================
+    reg  [1:0]   inj;                 // 0 idle; 1..3: inject IV || inj
+    reg  [95:0]  inj_iv;
+
+    // depth 4 >= triples between "complete" and their last AES output (3)
+    reg  [95:0]  q_iv   [0:3];
+    reg  [127:0] q_p0_0 [0:3], q_p1_0 [0:3], q_p0_1 [0:3], q_p1_1 [0:3];
+    reg  [1:0]   q_wp, q_rp;
+
+    // =========================================================================
+    // AES output capture -> GHASH -> push
+    // =========================================================================
+    reg  [1:0]   oidx;                // next AES output: 0 E(J0), 1 KS0, 2 KS1
+    reg  [127:0] ej0_0, ej0_1, c0_0, c0_1;
+
+    // E1: C0, C1, E(J0), IV of both servers; the multiplies are issued here.
+    // E2..E4 carry them while the multipliers work; result valid at E4.
+    reg          e1_v, e2_v, e3_v, e4_v;
+    reg  [95:0]  e1_iv, e2_iv, e3_iv, e4_iv;
+    reg  [127:0] e1_c0_0, e1_c1_0, e1_ej0_0, e1_c0_1, e1_c1_1, e1_ej0_1;
+    reg  [127:0] e2_c0_0, e2_c1_0, e2_ej0_0, e2_c0_1, e2_c1_1, e2_ej0_1;
+    reg  [127:0] e3_c0_0, e3_c1_0, e3_ej0_0, e3_c0_1, e3_c1_1, e3_ej0_1;
+    reg  [127:0] e4_c0_0, e4_c1_0, e4_ej0_0, e4_c0_1, e4_c1_1, e4_ej0_1;
+
+    wire [127:0] tag_0 = mA0_y ^ mB0_y ^ lh_s0 ^ e4_ej0_0;
+    wire [127:0] tag_1 = mA1_y ^ mB1_y ^ lh_s1 ^ e4_ej0_1;
+    wire         push  = e4_v;
+
+    wire pop0 = pop_s0 && (count_s0 != 0);
+    wire pop1 = pop_s1 && (count_s1 != 0);
+
+    integer qi;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            gen_state    <= G_IDLE;
-            prng_advance <= 1'b0;
-            gcm_start    <= 1'b0;
-            gcm_key      <= 128'b0;
-            gcm_iv       <= 96'b0;
-            gcm_blk0     <= 128'b0;
-            gcm_blk1     <= 128'b0;
-            gen_a <= 64'b0; gen_b <= 64'b0; gen_c <= 64'b0;
-            s0_a <= 64'b0; s0_b <= 64'b0; s0_c <= 64'b0;
-            s1_a <= 64'b0; s1_b <= 64'b0; s1_c <= 64'b0;
-            iv_for_s0 <= 96'b0; iv_for_s1 <= 96'b0;
-            enc_iv_s0  <= 96'b0;  enc_ct0_s0 <= 128'b0;
-            enc_ct1_s0 <= 128'b0; enc_tag_s0 <= 128'b0;
-            enc_iv_s1  <= 96'b0;  enc_ct0_s1 <= 128'b0;
-            enc_ct1_s1 <= 128'b0; enc_tag_s1 <= 128'b0;
-
+            boot <= FORMAL_SKIP_BOOT ? B_RUN : B_WAIT_SEED; bwait <= 2'd0;
+            kboot <= 128'b0; aes0_use_kboot <= 1'b0;
+            p_sw  <= FORMAL_SKIP_BOOT ? fz_psw : 48'b0;
+            h_s0  <= FORMAL_SKIP_BOOT ? fz_h0  : 128'b0; h_s1  <= FORMAL_SKIP_BOOT ? fz_h1  : 128'b0;
+            h2_s0 <= FORMAL_SKIP_BOOT ? fz_h20 : 128'b0; h2_s1 <= FORMAL_SKIP_BOOT ? fz_h21 : 128'b0;
+            h3_s0 <= FORMAL_SKIP_BOOT ? fz_h30 : 128'b0; h3_s1 <= FORMAL_SKIP_BOOT ? fz_h31 : 128'b0;
+            lh_s0 <= FORMAL_SKIP_BOOT ? fz_l0  : 128'b0; lh_s1 <= FORMAL_SKIP_BOOT ? fz_l1  : 128'b0;
+            dcnt <= 3'd0; drawing <= 1'b0;
+            d_a <= 64'b0; d_b <= 64'b0; d_s0a <= 64'b0; d_s0b <= 64'b0;
+            ctr <= 48'b0; inflight <= 4'd0;
+            inj <= 2'd0; inj_iv <= 96'b0;
+            aes_in0 <= 128'b0; aes_in1 <= 128'b0; aes_vin <= 1'b0;
+            q_wp <= 2'd0; q_rp <= 2'd0;
+            for (qi = 0; qi < 4; qi = qi + 1) begin
+                q_iv[qi] <= 96'b0;
+                q_p0_0[qi] <= 128'b0; q_p1_0[qi] <= 128'b0;
+                q_p0_1[qi] <= 128'b0; q_p1_1[qi] <= 128'b0;
+            end
+            oidx <= 2'd0;
+            ej0_0 <= 128'b0; ej0_1 <= 128'b0; c0_0 <= 128'b0; c0_1 <= 128'b0;
+            e1_v <= 1'b0; e2_v <= 1'b0; e3_v <= 1'b0; e4_v <= 1'b0;
+            e1_iv <= 96'b0; e2_iv <= 96'b0; e3_iv <= 96'b0; e4_iv <= 96'b0;
+            e1_c0_0 <= 128'b0; e1_c1_0 <= 128'b0; e1_ej0_0 <= 128'b0;
+            e1_c0_1 <= 128'b0; e1_c1_1 <= 128'b0; e1_ej0_1 <= 128'b0;
+            e2_c0_0 <= 128'b0; e2_c1_0 <= 128'b0; e2_ej0_0 <= 128'b0;
+            e2_c0_1 <= 128'b0; e2_c1_1 <= 128'b0; e2_ej0_1 <= 128'b0;
+            e3_c0_0 <= 128'b0; e3_c1_0 <= 128'b0; e3_ej0_0 <= 128'b0;
+            e3_c0_1 <= 128'b0; e3_c1_1 <= 128'b0; e3_ej0_1 <= 128'b0;
+            e4_c0_0 <= 128'b0; e4_c1_0 <= 128'b0; e4_ej0_0 <= 128'b0;
+            e4_c0_1 <= 128'b0; e4_c1_1 <= 128'b0; e4_ej0_1 <= 128'b0;
+            mA0_a <= 128'b0; mA0_b <= 128'b0; mB0_a <= 128'b0; mB0_b <= 128'b0;
+            mA1_a <= 128'b0; mA1_b <= 128'b0; mB1_a <= 128'b0; mB1_b <= 128'b0;
             wr_ptr_s0 <= 0; rd_ptr_s0 <= 0; count_s0 <= 0;
             wr_ptr_s1 <= 0; rd_ptr_s1 <= 0; count_s1 <= 0;
         end else begin
-            prng_advance <= 1'b0;
-            gcm_start    <= 1'b0;
+            aes_vin <= 1'b0;
 
-            // FIFO pop logic (independent of generation FSM)
-            if (pop_s0 && count_s0 != 0) begin
-                rd_ptr_s0 <= (rd_ptr_s0 == FIFO_DEPTH-1) ? 0 : rd_ptr_s0 + 1;
-                count_s0  <= count_s0 - 1;
-            end
-            if (pop_s1 && count_s1 != 0) begin
-                rd_ptr_s1 <= (rd_ptr_s1 == FIFO_DEPTH-1) ? 0 : rd_ptr_s1 + 1;
-                count_s1  <= count_s1 - 1;
-            end
-
-            case (gen_state)
-
-            // =================================================================
-            G_IDLE: begin
-                if (seeded_r && !any_full)
-                    gen_state <= G_DRAW_A;
-            end
-
-            // =================================================================
-            // Draw 5 random values for the triple + shares
-            // =================================================================
-            G_DRAW_A: begin
-                prng_advance <= 1'b1;
-                gen_state    <= G_DRAW_B;
-            end
-
-            G_DRAW_B: begin
-                gen_a        <= prng_out;
-                prng_advance <= 1'b1;
-                gen_state    <= G_DRAW_S0A;
-            end
-
-            G_DRAW_S0A: begin
-                gen_b        <= prng_out;
-                gen_c        <= gen_a & prng_out;  // c = a & b
-                prng_advance <= 1'b1;
-                gen_state    <= G_DRAW_S0B;
-            end
-
-            G_DRAW_S0B: begin
-                s0_a         <= prng_out;
-                prng_advance <= 1'b1;
-                gen_state    <= G_DRAW_S0C;
-            end
-
-            G_DRAW_S0C: begin
-                s0_b         <= prng_out;
-                prng_advance <= 1'b1;
-                gen_state    <= G_DRAW_IV0;
-            end
-
-            // =================================================================
-            // Draw IV for server 0's encryption (96 bits = 2 draws, use [95:0])
-            // =================================================================
-            G_DRAW_IV0: begin
-                s0_c         <= prng_out;
-                // Compute s1 shares
-                s1_a         <= s0_a ^ gen_a;
-                s1_b         <= s0_b ^ gen_b;
-                s1_c         <= prng_out ^ gen_c;  // s0_c = prng_out this cycle
-                prng_advance <= 1'b1;
-                gen_state    <= G_DRAW_IV1;
-            end
-
-            G_DRAW_IV1: begin
-                iv_for_s0[95:32] <= prng_out;
-                prng_advance     <= 1'b1;
-                gen_state        <= G_ENC_S0;
-            end
-
-            // =================================================================
-            // Encrypt server 0's shares
-            // =================================================================
-            G_ENC_S0: begin
-                iv_for_s0[31:0] <= prng_out[31:0];
-                gcm_key  <= key_s0;
-                gcm_iv   <= {iv_for_s0[95:32], prng_out[31:0]};
-                gcm_blk0 <= {s0_a, s0_b};
-                gcm_blk1 <= {s0_c, 64'h0};
-                gcm_start <= 1'b1;
-                gen_state <= G_WAIT_S0;
-            end
-
-            G_WAIT_S0: begin
-                if (gcm_done) begin
-                    enc_iv_s0  <= iv_for_s0;
-                    enc_ct0_s0 <= gcm_ct0;
-                    enc_ct1_s0 <= gcm_ct1;
-                    enc_tag_s0 <= gcm_tag;
-                    // Now draw IV for server 1
-                    prng_advance <= 1'b1;
-                    gen_state    <= G_DRAW_IV2;
+            // ---------------- boot ----------------
+            case (boot)
+                B_WAIT_SEED: if (seeded_r) boot <= B_KB0;
+                B_KB0: begin kboot[127:64] <= rnd; boot <= B_KB1; end
+                B_KB1: begin
+                    kboot[63:0] <= rnd; aes0_use_kboot <= 1'b1;
+                    bwait <= 2'd3; boot <= B_KSET;
                 end
-            end
-
-            // =================================================================
-            // Draw IV for server 1's encryption
-            // =================================================================
-            G_DRAW_IV2: begin
-                iv_for_s1[95:32] <= prng_out;
-                prng_advance     <= 1'b1;
-                gen_state        <= G_DRAW_IV3;
-            end
-
-            G_DRAW_IV3: begin
-                iv_for_s1[31:0] <= prng_out[31:0];
-                gen_state       <= G_ENC_S1;
-            end
-
-            // =================================================================
-            // Encrypt server 1's shares
-            // =================================================================
-            G_ENC_S1: begin
-                gcm_key  <= key_s1;
-                gcm_iv   <= iv_for_s1;
-                gcm_blk0 <= {s1_a, s1_b};
-                gcm_blk1 <= {s1_c, 64'h0};
-                gcm_start <= 1'b1;
-                gen_state <= G_WAIT_S1;
-            end
-
-            G_WAIT_S1: begin
-                if (gcm_done) begin
-                    enc_iv_s1  <= iv_for_s1;
-                    enc_ct0_s1 <= gcm_ct0;
-                    enc_ct1_s1 <= gcm_ct1;
-                    enc_tag_s1 <= gcm_tag;
-                    gen_state  <= G_PUSH;
+                B_KSET: if (bwait == 0) boot <= B_SEND0; else bwait <= bwait - 1'b1;
+                B_SEND0: begin
+                    aes_in0 <= 128'b0; aes_in1 <= 128'b0; aes_vin <= 1'b1;
+                    boot <= B_WAIT0;
                 end
-            end
-
-            // =================================================================
-            // Push encrypted entries into both FIFOs
-            // =================================================================
-            G_PUSH: begin
-                // Push to server 0 FIFO if not full.
-                //
-                // This guard formerly read
-                //     count_s0 < FIFO_DEPTH || (pop_s0 && count_s0 != 0)
-                // to admit a write when a pop freed a slot on the same cycle.
-                // Removed: the any_full stall in G_IDLE means G_PUSH is only
-                // ever reached with room in both queues, so the second
-                // disjunct could never be the reason a write happened. Proven
-                // twice over -- a_push_has_room_s0/s1 assert it directly, and
-                // a mutation forcing the guard true was shown equivalent to
-                // the original by the MCY miter.
-                //
-                // Removing it also removes a subtle coupling: the widened
-                // guard required the cancel clause below to drop its
-                // `count < FIFO_DEPTH` term, or count would reach
-                // FIFO_DEPTH+1. Two coupled edits, neither reachable, neither
-                // executable by any test. If any_full is ever relaxed, both
-                // must be reinstated together and verified.
-                if (count_s0 < FIFO_DEPTH) begin
-                    fifo_iv_s0[wr_ptr_s0]  <= enc_iv_s0;
-                    fifo_ct0_s0[wr_ptr_s0] <= enc_ct0_s0;
-                    fifo_ct1_s0[wr_ptr_s0] <= enc_ct1_s0;
-                    fifo_tag_s0[wr_ptr_s0] <= enc_tag_s0;
-                    wr_ptr_s0 <= (wr_ptr_s0 == FIFO_DEPTH-1) ? 0 : wr_ptr_s0 + 1;
-                    count_s0  <= count_s0 + 1;
+                B_WAIT0: if (aes_vout0) begin
+                    p_sw <= aes_out0[127:80];
+                    h_s1 <= aes_out1;
+                    aes0_use_kboot <= 1'b0;
+                    bwait <= 2'd3; boot <= B_KRESET;
                 end
-
-                // Push to server 1 FIFO if not full. See the note above.
-                if (count_s1 < FIFO_DEPTH) begin
-                    fifo_iv_s1[wr_ptr_s1]  <= enc_iv_s1;
-                    fifo_ct0_s1[wr_ptr_s1] <= enc_ct0_s1;
-                    fifo_ct1_s1[wr_ptr_s1] <= enc_ct1_s1;
-                    fifo_tag_s1[wr_ptr_s1] <= enc_tag_s1;
-                    wr_ptr_s1 <= (wr_ptr_s1 == FIFO_DEPTH-1) ? 0 : wr_ptr_s1 + 1;
-                    count_s1  <= count_s1 + 1;
+                B_KRESET: if (bwait == 0) boot <= B_SEND1; else bwait <= bwait - 1'b1;
+                B_SEND1: begin
+                    aes_in0 <= 128'b0; aes_in1 <= 128'b0; aes_vin <= 1'b1;
+                    boot <= B_WAIT1;
                 end
-
-                // Handle simultaneous pop + push count adjustments.
-                //
-                // The `count < FIFO_DEPTH` term is restored: it must match the
-                // write guard above. A write only happens when
-                // count < FIFO_DEPTH, so the cancel must apply on exactly that
-                // set. Widen one without the other and count either reaches
-                // FIFO_DEPTH+1 or fails to decrement on a pop.
-                if (pop_s0 && count_s0 != 0 && count_s0 < FIFO_DEPTH)
-                    count_s0 <= count_s0;  // push and pop cancel out
-                if (pop_s1 && count_s1 != 0 && count_s1 < FIFO_DEPTH)
-                    count_s1 <= count_s1;
-
-                gen_state <= G_IDLE;
-            end
-
-            default: gen_state <= G_IDLE;
-
+                B_WAIT1: if (aes_vout0) begin
+                    h_s0 <= aes_out0;
+                    boot <= B_SQ;
+                end
+                B_SQ: begin     // A: H*H, B: L*H
+                    mA0_a <= h_s0; mA0_b <= h_s0; mB0_a <= LEN_BLOCK; mB0_b <= h_s0;
+                    mA1_a <= h_s1; mA1_b <= h_s1; mB1_a <= LEN_BLOCK; mB1_b <= h_s1;
+                    bwait <= 2'd2; boot <= B_SQW;
+                end
+                B_SQW: if (bwait == 0) begin
+                    h2_s0 <= mA0_y; lh_s0 <= mB0_y; h2_s1 <= mA1_y; lh_s1 <= mB1_y;
+                    boot <= B_CUBE;
+                end else bwait <= bwait - 1'b1;
+                B_CUBE: begin   // A: H^2*H
+                    mA0_a <= h2_s0; mA0_b <= h_s0; mA1_a <= h2_s1; mA1_b <= h_s1;
+                    bwait <= 2'd2; boot <= B_CUBEW;
+                end
+                B_CUBEW: if (bwait == 0) begin
+                    h3_s0 <= mA0_y; h3_s1 <= mA1_y;
+                    boot <= B_RUN;
+                end else bwait <= bwait - 1'b1;
+                default: ;      // B_RUN: stay
             endcase
+
+            // ---------------- draw ----------------
+            if (draw_now) begin
+                case (dcnt)
+                    3'd0: d_a   <= rnd;
+                    3'd1: d_b   <= rnd;
+                    3'd2: d_s0a <= rnd;
+                    3'd3: d_s0b <= rnd;
+                    default: ;                 // 4: s0_c = rnd, used below
+                endcase
+                dcnt    <= (dcnt == 3'd4) ? 3'd0 : dcnt + 3'd1;
+                drawing <= (dcnt != 3'd4);
+            end
+
+            // ---------------- triple complete: queue + start injection ------
+            if (t_done) begin
+                q_iv[q_wp]   <= {p_sw, ctr};
+                q_p0_0[q_wp] <= {d_s0a, d_s0b};
+                q_p1_0[q_wp] <= {rnd, 64'h0};
+                q_p0_1[q_wp] <= {d_s0a ^ d_a, d_s0b ^ d_b};
+                q_p1_1[q_wp] <= {rnd ^ t_c, 64'h0};
+                q_wp   <= q_wp + 2'd1;
+                inj_iv <= {p_sw, ctr};
+                inj    <= 2'd1;
+                ctr    <= ctr + 48'd1;
+            end else if (inj != 2'd0) begin
+                inj <= (inj == 2'd3) ? 2'd0 : inj + 2'd1;
+            end
+
+            if (inj != 2'd0) begin
+                aes_in0 <= {inj_iv, 30'd0, inj};   // IV || 1, 2, 3
+                aes_in1 <= {inj_iv, 30'd0, inj};
+                aes_vin <= 1'b1;
+            end
+
+            // ---------------- AES outputs (run phase) ----------------
+            e1_v <= 1'b0;
+            if (run && aes_vout0) begin
+                case (oidx)
+                    2'd0: begin ej0_0 <= aes_out0; ej0_1 <= aes_out1; oidx <= 2'd1; end
+                    2'd1: begin
+                        c0_0 <= q_p0_0[q_rp] ^ aes_out0;
+                        c0_1 <= q_p0_1[q_rp] ^ aes_out1;
+                        oidx <= 2'd2;
+                    end
+                    default: begin
+                        e1_v     <= 1'b1;
+                        e1_iv    <= q_iv[q_rp];
+                        e1_c0_0  <= c0_0;  e1_c0_1 <= c0_1;
+                        e1_c1_0  <= (q_p1_0[q_rp] ^ aes_out0) & MASK_8B;
+                        e1_c1_1  <= (q_p1_1[q_rp] ^ aes_out1) & MASK_8B;
+                        e1_ej0_0 <= ej0_0; e1_ej0_1 <= ej0_1;
+                        q_rp     <= q_rp + 2'd1;
+                        oidx     <= 2'd0;
+                    end
+                endcase
+            end
+
+            // ---------------- GHASH: issue at E1, result at E4 ----------------
+            if (run && e1_v) begin
+                mA0_a <= e1_c0_0; mA0_b <= h3_s0; mB0_a <= e1_c1_0; mB0_b <= h2_s0;
+                mA1_a <= e1_c0_1; mA1_b <= h3_s1; mB1_a <= e1_c1_1; mB1_b <= h2_s1;
+            end
+            e2_v <= e1_v; e3_v <= e2_v; e4_v <= e3_v;
+            e2_iv <= e1_iv; e3_iv <= e2_iv; e4_iv <= e3_iv;
+            e2_c0_0 <= e1_c0_0; e2_c1_0 <= e1_c1_0; e2_ej0_0 <= e1_ej0_0;
+            e2_c0_1 <= e1_c0_1; e2_c1_1 <= e1_c1_1; e2_ej0_1 <= e1_ej0_1;
+            e3_c0_0 <= e2_c0_0; e3_c1_0 <= e2_c1_0; e3_ej0_0 <= e2_ej0_0;
+            e3_c0_1 <= e2_c0_1; e3_c1_1 <= e2_c1_1; e3_ej0_1 <= e2_ej0_1;
+            e4_c0_0 <= e3_c0_0; e4_c1_0 <= e3_c1_0; e4_ej0_0 <= e3_ej0_0;
+            e4_c0_1 <= e3_c0_1; e4_c1_1 <= e3_c1_1; e4_ej0_1 <= e3_ej0_1;
+
+            // ---------------- push (both FIFOs, same cycle) ----------------
+            if (push) begin
+                fifo_iv_s0[wr_ptr_s0]  <= e4_iv;
+                fifo_ct0_s0[wr_ptr_s0] <= e4_c0_0;
+                fifo_ct1_s0[wr_ptr_s0] <= e4_c1_0;
+                fifo_tag_s0[wr_ptr_s0] <= tag_0;
+                wr_ptr_s0 <= (wr_ptr_s0 == FIFO_DEPTH-1) ? 0 : wr_ptr_s0 + 1;
+                fifo_iv_s1[wr_ptr_s1]  <= e4_iv;
+                fifo_ct0_s1[wr_ptr_s1] <= e4_c0_1;
+                fifo_ct1_s1[wr_ptr_s1] <= e4_c1_1;
+                fifo_tag_s1[wr_ptr_s1] <= tag_1;
+                wr_ptr_s1 <= (wr_ptr_s1 == FIFO_DEPTH-1) ? 0 : wr_ptr_s1 + 1;
+            end
+            if (pop0) rd_ptr_s0 <= (rd_ptr_s0 == FIFO_DEPTH-1) ? 0 : rd_ptr_s0 + 1;
+            if (pop1) rd_ptr_s1 <= (rd_ptr_s1 == FIFO_DEPTH-1) ? 0 : rd_ptr_s1 + 1;
+            count_s0 <= count_s0 + (push ? 1'b1 : 1'b0) - (pop0 ? 1'b1 : 1'b0);
+            count_s1 <= count_s1 + (push ? 1'b1 : 1'b0) - (pop1 ? 1'b1 : 1'b0);
+
+            // credits: +1 when a triple starts, -1 when it is pushed
+            inflight <= inflight + (start_triple ? 4'd1 : 4'd0) - (push ? 4'd1 : 4'd0);
         end
     end
 
 // ---------------------------------------------------------------------------
-// Formal property attachment. Inert unless FORMAL is defined, which only
-// `read -define FORMAL` / `read -formal` in the SymbiYosys flow does. Vivado
-// never defines it, so the synthesized netlist is unaffected.
+// Formal properties: formal/step2/pregen (own define, so flows that read this
+// file with -formal are unaffected). Vivado never defines it.
 // ---------------------------------------------------------------------------
-`ifdef FORMAL
-`include "bmt_pregen_props_inst.vh"
+`ifdef PREGEN_PROPS
+`include "bmt_pregen_props.vh"
 `endif
 
 endmodule

@@ -1,122 +1,158 @@
-# PILOT MPC switch -- RTL
+# rtl — PILOT switch RTL (2026-12-09)
 
-In-path FPGA switch for PILOT. It forwards PILOT frames between two servers
-and a client over AXI-Stream, and answers triple requests with Beaver
-multiplication triples pre-generated and AES-128-GCM-encrypted in the
-background, one encrypted share per server.
+An in-path FPGA switch for PILOT, with two servers and a client on 512-bit
+AXI-Stream ports. It does two things:
+- it forwards ordinary PILOT frames between the three ports;
+- it answers authenticated **triple requests** with Beaver multiplication
+  triples (a, b, c = a & b). Each server's XOR share of a triple is encrypted
+  under that server's key.
 
-**Version:** hardcoded AES + MAC keys (key provisioning shelved), HMAC request/response
-authentication, boot-seed gate, 2026-10-07.
+Triples are generated and encrypted in the background, and requests and
+responses are authenticated with AES-GCM-SIV tags.
+
+Top module: **`pilot_switch_top`**. There are 11 files.
 
 ## Hierarchy
 
 ```
-pilot_switch_top                     pilot_switch_top.sv   (top, packet FSM, seed gate)
- ├─ u_hmac      pilot_hmac           pilot_hmac.v          (HMAC-SHA256, request + response)
- ├─ u_sha_auth  sha256_core          sha256_core.v         (SHA-256, driven by u_hmac)
- │    ├─ sha256_w_mem                sha256_w_mem.v        (message schedule)
- │    └─ sha256_k_constants          sha256_k_constants.v  (round constants)
- └─ u_bmt   bmt_pregen               bmt_pregen.v          (triple generator + 2 FIFOs)
-     ├─ u_prng  prng_xoshiro256pp    prng_xoshiro256pp.sv  (randomness, stand-in)
-     └─ u_gcm   aes_gcm_encrypt_24b  aes_gcm_encrypt_24b.v (24-byte AES-128-GCM)
-         ├─ u_aes   aes128_encrypt_pipeline_fpga   aes128_round_fpga.v
-         │    ├─ aes128_key_expansion_fpga         aes128_key_expansion_fpga.v
-         │    └─ aes128_round_fpga x10             aes128_round_fpga.v
-         │         └─ S-box, ShiftRows, MixColumns, AddRoundKey   aes_func.v
-         └─ u_ghash ghash_single_cycle_fpga        ghash_single_cycle_fpga.v
-pilot_pkg  (package: constants, header layout)     pilot_pkg.sv
+pilot_switch_top                 pilot_switch_top.sv  ports, word-RAM buffers, packet FSM,
+ │                                                     seed gate, replay marks, response build
+ ├─ u_tag  pilot_siv_tag          pilot_siv_tag.v      streaming AES-GCM-SIV tag engine
+ │   │                                                 (request TAG check, response RTAG)
+ │   ├─ u_aes  aes128_pipe_kt      aes128_pipe_kt.v     AES-128, key pipelined with the data
+ │   └─ 5 x    bmt_gfmul2          bmt_gfmul2.v         2-stage GF(2^128) multiplier
+ └─ u_bmt  bmt_pregen             bmt_pregen.v         streaming triple generator + 2 FIFOs
+     ├─ u_prng  prng_xoshiro256pp  prng_xoshiro256pp.sv 64 bits per cycle
+     ├─ u_aes0  aes128_pipe_kt     aes128_pipe_kt.v     AES pipeline, server 0 key (+ boot key)
+     ├─ u_aes1  aes128_encrypt_pipeline_fpga            AES pipeline, server 1 key
+     │                             aes128_round_fpga.v
+     └─ 4 x     bmt_gfmul2         bmt_gfmul2.v         GHASH of each GCM entry
+pilot_pkg                         pilot_pkg.sv         constants, header layout
 ```
-
-13 RTL files in all.
-
-## Files
 
 | File | Contents |
 |---|---|
-| `pilot_switch_top.sv` | Seed gate; ingest, parse, request authentication (`S_AUTH`), response build (header, payload copy, triple trailer), response MAC (`S_RMAC`), egress mux |
-| `bmt_pregen.v` | Boot-seed gate; draws a/b, computes c, splits into shares, encrypts each share under its server's key, pushes to per-server FIFOs |
-| `prng_xoshiro256pp.sv` | xoshiro256++, 64 bits per advance; seed load (bmt_pregen admits one nonzero seed per reset) |
-| `aes_gcm_encrypt_24b.v` | AES-128-GCM for exactly 24 bytes, no AAD; outputs CT0, CT1 (upper 64 bits) and tag |
-| `aes128_round_fpga.v` | One AES round, and the 11-cycle unrolled pipeline `aes128_encrypt_pipeline_fpga` |
+| `aes128_round_fpga.v` | One AES round, and the 11-cycle pipeline `aes128_encrypt_pipeline_fpga` |
 | `aes128_key_expansion_fpga.v` | Combinational AES-128 key schedule |
-| `aes_func.v` | S-box, GF(2^8) x2/x3, SubBytes, ShiftRows, MixColumns, AddRoundKey, SubWord |
-| `ghash_single_cycle_fpga.v` | Karatsuba GF(2^128) multiplier and 2-stage GHASH |
-| `pilot_pkg.sv` | Ethertype, magic numbers, ranks, header structs |
-| `pilot_hmac.v` | HMAC-SHA256 (RFC 2104), 32-byte key, message read block by block from the switch buffer |
-| `sha256_core.v`, `sha256_w_mem.v`, `sha256_k_constants.v` | SHA-256 core (Secworks, BSD-2-Clause; keep the license headers) |
+| `aes_func.v` | S-box, SubBytes, ShiftRows, MixColumns, AddRoundKey, SubWord |
+| `ghash_single_cycle_fpga.v` | GF(2^128) product `gf_pmul_128` and reduction `gf_reduce_128` (used by `bmt_gfmul2`) |
 
-## Top-level parameters
+## Parameters
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `MAX_FRAME_BYTES` | 8192 | Frame buffer size (in and out) |
-| `BMT_FIFO_DEPTH` | 128 | Pre-generated triples per server |
-| `BMT_BUNDLE_SIZE` | 64 | Triple trailer padded to this many entries (0 = no padding) |
-| `DATA_W` | 512 | AXI-Stream width |
-| `AES_KEY_S0`, `AES_KEY_S1` | placeholders | Per-server AES-128 keys. **Override at integration**; keep real values out of version control. Elaboration fails if equal. |
-| `MAC_KEY_S0`, `MAC_KEY_S1` | placeholders | Per-server HMAC-SHA256 keys (256-bit). Override at integration. |
-| `SEED_GATE` | 1 | 1: no request service or triple generation until a nonzero seed arrives. 0: start after reset from a fixed default seed (testing only). |
+| `MAX_FRAME_BYTES` | 8192 | Input and output buffer size. Must be a multiple of 64. |
+| `BMT_FIFO_DEPTH` | 128 | Pre-generated triples held per server |
+| `BMT_BUNDLE_SIZE` | 64 | The triple trailer is always padded to this many entries, so a response never reveals how many triples were asked for |
+| `DATA_W` | 512 | AXI-Stream width. **Must be 512** (elaboration stops otherwise). |
+| `AES_KEY_S0`, `AES_KEY_S1` | placeholders | Per-server AES-128 keys for the triple shares. Must differ (elaboration stops otherwise). |
+| `MAC_KEY_S0`, `MAC_KEY_S1` | placeholders | Per-server 256-bit tag keys. Bits [255:128] are K_req (request tags), bits [127:0] are K_rsp (response tags). |
+| `SEED_GATE` | 1 | 1: serve nothing and generate nothing until a seed arrives. 0: start from a fixed seed (testing only). |
+
+**The key defaults are placeholders.** Set real keys as generics at
+integration, and keep them out of version control. Each server must be given
+its key pair out of band.
 
 ## Ports
 
-- `clk`, `rst_n` (active-low, asynchronous)
-- `seed_valid`, `seed_data[255:0]`: **required** once per reset (SEED_GATE=1).
-  The first `seed_valid` with nonzero `seed_data` after reset is latched and
-  loaded into the PRNG; a zero seed is ignored (all-zero is xoshiro's fixed
-  point), and so is every later seed until the next reset. Drive it from a
-  fresh entropy source on every boot.
-- Ports 0/1/2 (server 0, server 1, client): AXI-Stream in `s*_t{data,keep,last,valid,ready}`
-  and out `m*_t{data,keep,last,valid,ready}`
+| Port | Use |
+|---|---|
+| `clk`, `rst_n` | One clock; active-low asynchronous reset |
+| `seed_valid`, `seed_data[255:0]` | **Required once per reset.** The first nonzero seed is loaded into the PRNG; zero seeds and any later seeds are ignored. It must be fresh, secret random data on every boot. |
+| `s0_*` / `m0_*` | Server 0: AXI-Stream in (`tdata`, `tkeep`, `tlast`, `tvalid`, `tready`) and out |
+| `s1_*` / `m1_*` | Server 1: in and out |
+| `s2_*` / `m2_*` | Client: in and out |
 
-## Behaviour summary
+**Ingress requirement** (what an Ethernet MAC's AXI-Stream normally gives):
+- every beat except the last is full (all 64 bytes kept);
+- the last beat's kept bytes are contiguous from byte 0, in `tdata[511:504]`.
 
-- Frames are accepted one at a time, from the first port with `tvalid`.
-- Frames longer than `MAX_FRAME_BYTES` are discarded to `tlast`. Frames
+A frame that breaks this is dropped.
+
+**Debug counters.** These are internal signals, not ports; probe them with an
+ILA if needed: `auth_drops`, `replay_drops`, `unprovisioned_drops`,
+`oversize_drops`, `malformed_drops`, `starved_drops`, `last_seq_s0/1` and
+`resp_seq_s0/1`.
+
+## Behaviour
+
+**Accepting frames.**
+- Frames are taken one at a time, from the first port with `tvalid`.
+- Frames longer than `MAX_FRAME_BYTES` are discarded up to `tlast`; frames
   shorter than 26 bytes are dropped.
-- A frame is a **request** if it is at least 86 bytes, from and to a server
-  rank, a vector message with the request flag and request magic. Requests
-  are dropped if no seed has arrived yet, if the payload (+16-byte TAG) is
-  too large for the response or truncated, if the HMAC TAG is wrong, or if
-  SEQ (bytes 42..45) is not above the last one accepted from that server.
-  Otherwise the response goes to the *other* server: rebuilt header,
-  payload copied, then `BMT_BUNDLE_SIZE` x 52-byte trailer entries
-  (IV 12 B, CT0 16 B, CT1 8 B, tag 16 B), real triples first, zero padding
-  after, then a 16-byte RTAG (HMAC with the destination server's MAC key)
-  over bytes 14..end, with a per-destination RSEQ in bytes 42..45.
-- Any other frame is forwarded unchanged to the port its receiver rank names.
 
-## Build
+**Requests.** A frame is treated as a request if it goes from one server to
+the other with the request flag and magic. A request is served only if all
+of these hold:
+- the switch has been seeded;
+- its **TAG** verifies, using the sender's K_req;
+- its SEQ (bytes 42..45) is above the last SEQ accepted from that server;
+- its sizes are consistent.
 
-- Vivado: add all 13 files; top is `pilot_switch_top`; set `AES_KEY_S0` /
-  `AES_KEY_S1`, `MAC_KEY_S0` / `MAC_KEY_S1` as generics. Do not define
-  `HMAC_STUB` (formal only).
-- Do **not** define `FORMAL` (it pulls in the property modules) or
-  `PILOT_FIXED_KEYS` (mutation-campaign only) for synthesis or simulation.
-- `pilot_switch_top.sv` and `bmt_pregen.v` include property files under
-  `` `ifdef FORMAL ``; those live in the `formal/` directory, not here.
+Otherwise it is dropped silently and counted.
 
-- The three SHA-256 files set `` `default_nettype none `` and do not reset it
-  (`pilot_hmac.v` does). If a file compiled after them reports implicit-net
-  errors, compile the SHA files later or add `` `default_nettype wire `` at
-  their end.
+**Responses.** A served request produces a response to the *other* server,
+containing:
+- a rebuilt header with a per-destination RSEQ;
+- the request's payload, copied;
+- `BMT_BUNDLE_SIZE` entries of 52 bytes each (IV 12 B, CT0 16 B, CT1 8 B,
+  GCM tag 16 B): the real triples first, then zero padding;
+- a 16-byte **RTAG** under the destination's K_rsp.
 
-## Bugs fixed in this RTL
+**One-sided traffic.** If one server keeps requesting while the other doesn't,
+the generator can't refill (its FIFOs are paired). Such requests are dropped
+(`starved_drops`) instead of hanging the switch.
 
-1. `bmt_pregen`: FIFOs desynchronised when one was full (`both_full` -> `any_full`).
-2. (verification stub, not in this folder) AES-GCM stub accepted `start` a cycle early.
-3. Unbounded ingest overwrote the header -> oversized-frame guard + `S_DISCARD`.
-4. Byte counters one bit too narrow -> `CNT_W = ADDR_W + 1`.
-5. Pop strobe one cycle stale -> `pop_inflight` gating.
-6. Runt/truncated frames parsed on stale buffer bytes -> minimum-length checks
-   and truncated-payload reject in `S_PARSE`.
+**Everything else** is forwarded unchanged to the port its receiver rank names.
 
-7. Same triples and GCM IVs after every reset (PRNG ran from constant reset
-   state) -> seed gate in `pilot_switch_top` (`keys_valid`, requests dropped
-   until seeded) plus a one-seed-per-reset gate inside `bmt_pregen`
-   (`seeded`; nothing is drawn, encrypted or pushed before it).
-8. An all-zero seed froze the PRNG at zero (all triples zero, one repeated
-   GCM IV) -> zero seeds ignored at both gates.
+| Cryptography | Algorithm |
+|---|---|
+| TAG and RTAG | AES-128-GCM-SIV tag (RFC 8452): empty plaintext, fixed zero nonce, over a 14-byte pseudo-header plus frame bytes 14..tag−1. Computed as the frame streams. |
+| Triple shares | AES-128-GCM under the destination server's key. IV = P_sw (48 bits, fresh per boot) ‖ a 48-bit counter, so no IV ever repeats under a key. |
+| Randomness | xoshiro256++ seeded from `seed_data` (a stand-in; decide whether a cryptographically secure generator is required) |
 
-Also: parse-time `MAX_PAYLOAD_WORDS` reject; `pilot_pkg` functions inlined
-at their call sites (Yosys workaround).
+## FPGA result (Alveo U55C, xcu55c-fsvh2892-2L-e, Vivado 2025.2)
 
+Out-of-context synthesis and full place and route, with one 200 MHz clock
+(`create_clock -period 5.000 [get_ports clk]`):
+
+| | Result |
+|---|---|
+| Setup, worst slack | **+0.057 ns, met** (0 failing endpoints) |
+| Hold, worst slack | +0.026 ns, met |
+| LUTs | 100,790 (7.7%) |
+| Registers | 135,449 (5.2%) |
+| Block RAM tiles | 45 (2.2%) |
+| DSPs | 1 |
+
+**The margin is thin.** The worst path is mostly wiring, from the
+high-fanout `keys_valid` to the generator's tag FIFO enables. Registering a
+local copy of `keys_valid` inside `bmt_pregen` should recover several tenths
+of a nanosecond.
+
+**Synthesis memory.** Run Vivado single-threaded
+(`set_param general.maxThreads 1`). With 4 threads, synthesis ran out of
+memory on a 32 GB machine.
+
+## Build notes
+
+- **Top:** `pilot_switch_top`. Compile the `.sv` files as SystemVerilog,
+  `pilot_pkg.sv` first.
+- **Defines.** Do **not** define these; they belong to the formal and
+  mutation flows, and they include property files that aren't in this folder:
+  - `FORMAL`
+  - `PILOT_FIXED_KEYS`
+  - `PREGEN_PROPS`
+  - `PRNG_PROPS`
+  - `SIV_PROPS`
+- **`FORMAL` in `pilot_siv_tag.v`.**
+  - Without `FORMAL` (synthesis and simulation): the key-power table is held
+    as 4 per-lane block-RAM copies.
+  - With `FORMAL`: the original single table is used.
+
+  Both behave the same.
+- **Icarus Verilog** needs a patched copy of `pilot_switch_top.sv` and
+  `prng_xoshiro256pp.sv`; `../rtl_sim/common.sh` makes it. Vivado needs no
+  changes.
+
+Tests, simulation results and performance figures are in `../rtl_sim/README.md`.

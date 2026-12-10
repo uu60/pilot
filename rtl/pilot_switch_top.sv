@@ -19,6 +19,9 @@
 //                    32-bit big-endian, strictly increasing per server
 //     bytes T..T+15  TAG = HMAC-SHA256(mac_key_s<sender>, bytes 14..T-1)[0:16]
 //                    with T = 86 + payload_size*8 (right after the payload)
+//   [2026-11-20, PROTOCOL_v2: TAG/RTAG are now the AES-GCM-SIV tag computed by
+//    pilot_siv_tag (u_tag), K_req/K_rsp split from MAC_KEY_Si; the HMAC text
+//    below describes v1 and is kept for the history of the structure.]
 //   mac_key_s0/s1 are hardcoded (see "Keys" below). S_AUTH runs pilot_hmac over ibuf and serves the
 //   request only if the tag matches AND SEQ is greater than the last SEQ
 //   accepted from that server; otherwise the request is dropped and counted
@@ -273,12 +276,14 @@ module pilot_switch_top #(
     logic bmt_rst_n;
     assign bmt_rst_n = rst_n & keys_valid;
 
+    // FIFO occupancy (the starvation guard in S_AUTH / S_WAIT_BMT)
+    wire [$clog2(BMT_FIFO_DEPTH):0] fifo_cnt_s0, fifo_cnt_s1;
     bmt_pregen #(.FIFO_DEPTH(BMT_FIFO_DEPTH)) u_bmt (
         .clk(clk), .rst_n(bmt_rst_n),     // held in reset until keys_valid
         .key_s0(aes_key_s0), .key_s1(aes_key_s1),
         .seed_valid(bmt_seed_valid), .seed_data(bmt_seed_data),
         .seeded(bmt_seeded),
-        .fifo_count_s0(), .fifo_count_s1(),
+        .fifo_count_s0(fifo_cnt_s0), .fifo_count_s1(fifo_cnt_s1),
         .pop_s0(pop_s0), .pop_iv_s0(pop_iv_s0),
         .pop_ct0_s0(pop_ct0_s0), .pop_ct1_s0(pop_ct1_s0),
         .pop_tag_s0(pop_tag_s0), .pop_valid_s0(pop_valid_s0),
@@ -288,12 +293,50 @@ module pilot_switch_top #(
     );
 
     // =========================================================================
-    // Frame buffers
+    // Frame buffers (2026-11-27 redesign): word RAMs, one 64-byte beat a word
     // =========================================================================
-    logic [7:0] ibuf [0:MAX_FRAME_BYTES-1];
-    logic [7:0] obuf [0:MAX_FRAME_BYTES-1];
+    // Before: ibuf/obuf were MAX_FRAME_BYTES single-byte registers, written
+    // and read at any byte offset -- a WORDS-way byte mux per read lane and a
+    // 64-way write decode per byte (timing risk at 200 MHz, and the reason the
+    // buffer proofs ran out of memory). Now each is a simple dual-port RAM of
+    // MAX_FRAME_BYTES/64 words (block RAM), and every access is a whole word:
+    //   ibuf  ingest writes beat k to word k; the tag feed, the payload copy
+    //         and frame forwarding read whole words; header beats 0 and 1 are
+    //         also kept in registers (hdr_w0/hdr_w1) for the parser.
+    //   obuf  a byte packer (below) appends the response in order -- header,
+    //         payload, triples, RTAG -- and writes it a word at a time; the
+    //         output reads whole words and starts while the response is still
+    //         being built.
+    // INGRESS REQUIREMENT (standard for an Ethernet MAC's AXI-Stream): every
+    // beat but the last is full; the last beat's kept bytes are contiguous
+    // from byte 0 (tkeep[63] down). Any other tkeep drops the frame
+    // (malformed_drops).
+    localparam integer WORDS = MAX_FRAME_BYTES / 64;
+    localparam integer WA_W  = $clog2(WORDS);
+    if (DATA_W != 512 || (MAX_FRAME_BYTES % 64) != 0) begin : g_w_check
+        $error("pilot_switch_top: DATA_W must be 512 and MAX_FRAME_BYTES a multiple of 64");
+        ERROR_DATA_W_MUST_BE_512_AND_MAX_FRAME_BYTES_A_MULTIPLE_OF_64 u_err ();
+    end
+    (* ram_style = "block" *) logic [511:0] ibuf_mem [0:WORDS-1];
+    (* ram_style = "block" *) logic [511:0] obuf_mem [0:WORDS-1];
+    logic            ib_we, ob_we;
+    logic [WA_W-1:0] ib_wa, ib_ra, ob_wa, ob_ra;
+    logic [511:0]    ib_wd, ob_wd, ib_rd, ob_rd;
+    always_ff @(posedge clk) begin
+        if (ib_we) ibuf_mem[ib_wa] <= ib_wd;
+        ib_rd <= ibuf_mem[ib_ra];
+    end
+    always_ff @(posedge clk) begin
+        if (ob_we) obuf_mem[ob_wa] <= ob_wd;
+        ob_rd <= obuf_mem[ob_ra];
+    end
     logic [CNT_W-1:0] ibuf_len;
     logic [CNT_W-1:0] obuf_len;
+    // header beats 0 and 1 (bytes 0..127); byte i = hdr[1023 - 8*i -: 8]
+    logic [511:0]  hdr_w0, hdr_w1;
+    wire  [1023:0] hdr = {hdr_w0, hdr_w1};
+`define HB(i) hdr[1023 - 8*(i) -: 8]
+
 
     // =========================================================================
     // State machine
@@ -309,7 +352,8 @@ module pilot_switch_top #(
         S_DONE,
         S_DISCARD,  // oversized frame: consume to tlast, emit nothing
         S_AUTH,     // request: verify TAG and SEQ before serving it
-        S_RMAC      // response: append RTAG before sending it
+        S_RMAC,     // response: append RTAG before sending it (unused since step 4a)
+        S_WAIT_BMT  // authentic request: wait (no pop yet) until its triples exist
     } state_t;
 
     state_t state;
@@ -333,7 +377,17 @@ module pilot_switch_top #(
     logic [31:0] runt_drops;
     logic [31:0] unprovisioned_drops;   // requests seen while !keys_valid
     logic [31:0] auth_drops;            // requests with a wrong TAG
+    // STARVATION GUARD (2026-11-20, STEP0_BASELINE.md "one server alone can
+    // hang the switch"). A request pops its destination's FIFO only once
+    // that FIFO already holds every triple it needs, so a response is never
+    // abandoned after a pop (that would break the servers' pairing). While
+    // it waits nothing is popped. It is dropped, and counted here, only when
+    // it can never be served: the requester's OWN FIFO is full, so the
+    // generator is stopped (it needs room in both FIFOs) and the destination
+    // FIFO cannot grow.
+    logic [31:0] starved_drops;
     logic [31:0] replay_drops;          // authentic requests with a stale SEQ
+    logic [31:0] malformed_drops;       // frames whose tkeep breaks the INGRESS REQUIREMENT
     logic [31:0] last_seq_s0, last_seq_s1;  // highest SEQ accepted per server
     logic [31:0] resp_seq_s0, resp_seq_s1;  // last RSEQ sent to each server
 
@@ -348,13 +402,11 @@ module pilot_switch_top #(
     logic [1:0]  in_port, out_port;
 
     // Counters
-    logic [CNT_W-1:0] wr_byte, out_byte_ptr, obuf_wr, copy_idx;
+    logic [CNT_W-1:0] wr_byte, obuf_wr, copy_idx;
     logic [31:0]       bmt_idx;
 
     // Pop control
-    reg pop_s0_r, pop_s1_r;
-    assign pop_s0 = pop_s0_r;
-    assign pop_s1 = pop_s1_r;
+    reg pop_s0_r, pop_s1_r;         // unused since 2026-11-20 (pop is combinational)
 
     // Destination FIFO mux — selects the right server's FIFO outputs
     // based on out_port so S_POP_BMT doesn't duplicate the write logic.
@@ -387,92 +439,125 @@ module pilot_switch_top #(
     // Not worth it: tb_pregen_rate measured 4928 cycles to GENERATE a bundle
     // against 894 to deliver one, so the design is generator-bound by 5.5x
     // and BMT_BUNDLE_SIZE extra cycles here disappear into that.
-    wire         pop_inflight  = pop_s0_r || pop_s1_r;
-    wire         dst_pop_valid = ((out_port == 2'd1) ? pop_valid_s1 : pop_valid_s0)
-                                 && !pop_inflight;
+    // 2026-11-20 (25G step 4a): the pop is COMBINATIONAL. It is raised in the
+    // S_POP_BMT cycle that copies the FIFO head into obuf, so the FIFO
+    // advances on that same edge and the next cycle sees the next entry: one
+    // entry per cycle (the registered strobe above needed two). It is raised
+    // only while the destination FIFO is non-empty, so there is never a pop
+    // on empty (the generator's consumer obligation).
+    wire         dst_pop_valid = (out_port == 2'd1) ? pop_valid_s1 : pop_valid_s0;
+    wire [$clog2(BMT_FIFO_DEPTH):0] dst_cnt = (out_port == 2'd1) ? fifo_cnt_s1 : fifo_cnt_s0;
+    wire [$clog2(BMT_FIFO_DEPTH):0] src_cnt = (out_port == 2'd1) ? fifo_cnt_s0 : fifo_cnt_s1;
+    wire [31:0]  bmt_need      = (req_bmt_count_raw < req_bmt_count) ? req_bmt_count_raw
+                                                                    : req_bmt_count;
+    // registered (TIMING): one cycle old is safe -- while a request waits
+    // nothing pops, so the destination FIFO only grows
+    logic        bmt_have, src_fifo_full;
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) begin bmt_have <= 1'b0; src_fifo_full <= 1'b0; end
+        else begin
+            bmt_have      <= ({{(32 - $clog2(BMT_FIFO_DEPTH) - 1){1'b0}}, dst_cnt} >= bmt_need);
+            src_fifo_full <= (src_cnt == BMT_FIFO_DEPTH);
+        end
+    // TIMING (2026-11-27): the 32-bit bmt_idx compares are replaced in
+    // S_POP_BMT by registered down-counters (pop_real_left: real triples
+    // still to pop, pop_pad_left: padding entries), so only a zero test of a
+    // register sits in front of the pop strobe and the packer command.
+    logic [31:0] pop_real_left, pop_pad_left;
+    wire         pop_real_more = (pop_real_left != 32'd0);
+    wire         pop_pad_more  = (pop_pad_left  != 32'd0);
+    wire         pop_now       = (state == S_POP_BMT) && pop_real_more && dst_pop_valid;
+    assign pop_s0 = pop_now && (out_port != 2'd1);
+    assign pop_s1 = pop_now && (out_port == 2'd1);
     wire [95:0]  dst_pop_iv    = (out_port == 2'd1) ? pop_iv_s1    : pop_iv_s0;
     wire [127:0] dst_pop_ct0   = (out_port == 2'd1) ? pop_ct0_s1   : pop_ct0_s0;
     wire [127:0] dst_pop_ct1   = (out_port == 2'd1) ? pop_ct1_s1   : pop_ct1_s0;
     wire [127:0] dst_pop_tag   = (out_port == 2'd1) ? pop_tag_s1   : pop_tag_s0;
 
+
     // =========================================================================
-    // Request authentication: HMAC-SHA256 over ibuf[MAC_START .. T-1]
+    // Request / response tags: AES-GCM-SIV tag engine (PROTOCOL_v2.md 3.1,
+    // 25G step 4a). It takes the frame from byte 0 at one 512-bit beat per
+    // beat_valid; the tag is ready a fixed 18 cycles after the last beat.
+    //   request   beats = ibuf words 0 .. ceil(T/64)-1, read from ibuf_mem in
+    //             S_AUTH (rq_fd_*); one more word is read so the received TAG
+    //             (bytes T..T+15, which may straddle two words) is captured.
+    //   response  beats = the packer's words, fed as they are produced, plus
+    //             the partial last word before the RTAG (the packer's "tail");
+    //             the length L is known when the response starts.
     // =========================================================================
-    logic         hmac_start;            // one-cycle pulse, first cycle of S_AUTH
-    logic [255:0] hmac_key;
-    logic [15:0]  hmac_len;
-    wire          hmac_busy, hmac_done, hmac_err;
-    wire  [255:0] hmac_mac;
-    wire  [10:0]  hmac_msg_idx;
-    logic [511:0] hmac_msg_blk;
+    logic         tag_start;            // one-cycle pulse before the first beat
+    logic [1:0]   tag_kid;              // {is_response, server}
+    logic [13:0]  tag_len;              // tag offset X (bytes covered)
+    logic [7:0]   tag_beat;             // beats fed so far
+    logic [7:0]   tag_nbeat;            // ceil(X / 64)
+    wire          tag_ready, tag_busy, tag_done;
+    wire  [127:0] tag_out;
+    logic         rtag_pending;         // response sent while its RTAG is computed
 
-    // Message window: block j is ibuf[MAC_START + 64*j .. +63] (request), or
-    // obuf[...] in S_RMAC (response). ibuf is written only in S_INGEST and obuf
-    // not at all during S_RMAC, so the message is fixed for the whole run.
-    // Bytes at or beyond MAX_FRAME_BYTES, and blocks j >= WIN_BLKS, read 0.
-    //
-    // Written as a select on the BLOCK index: lane k of block j can only be
-    // byte MAC_START + 64*j + k, so each lane is a WIN_BLKS-way mux (4 at
-    // 256-byte frames, 128 at 8192) rather than a mux over the whole buffer
-    // indexed by a computed address. Same function; the computed-address
-    // form cost 64 full-buffer muxes per buffer, per clock, in every proof.
-    localparam int unsigned WIN_BLKS = (MAX_FRAME_BYTES - MAC_START + 63) / 64;
-    always_comb
-        for (int k = 0; k < 64; k++) begin
-            automatic logic [7:0] bi, bo;
-            bi = 8'h00;
-            bo = 8'h00;
-            for (int j = 0; j < WIN_BLKS; j++)
-                if (hmac_msg_idx == j && MAC_START + 64 * j + k < MAX_FRAME_BYTES) begin
-                    bi = ibuf[(MAC_START + 64 * j + k < MAX_FRAME_BYTES) ? MAC_START + 64 * j + k : 0];
-                    bo = obuf[(MAC_START + 64 * j + k < MAX_FRAME_BYTES) ? MAC_START + 64 * j + k : 0];
-                end
-            // S_AUTH MACs the request in ibuf, S_RMAC the response in obuf
-            hmac_msg_blk[(63 - k)*8 +: 8] = (state == S_RMAC) ? bo : bi;
-        end
+    // request feed: issue reads of words 0 .. tag_nbeat, data one cycle later
+    logic         rq_fd_v;              // ib_rd holds word rq_fd_i this cycle
+    logic [7:0]   rq_fd_k, rq_fd_i;
+    logic [511:0] rx_wa, rx_wb;         // words T>>6 and T>>6 + 1
+    // response feed: packer output (declared with the packer below)
+    logic         pk_o_v, pk_o_ram, pk_o_tag;
+    logic [511:0] pk_o_d;
+    wire          rs_fd_v  = pk_o_v && pk_o_tag;
+    wire          tag_feed = (rq_fd_v && (rq_fd_i < tag_nbeat)) || rs_fd_v;
+    wire  [511:0] tag_beat_data = rs_fd_v ? pk_o_d : ib_rd;
 
-`ifdef HMAC_STUB
-    // Formal: arbitrary MAC and latency (hmac_stub.sv); pilot_hmac is proven
-    // on its own by pilot_hmac.sby.
-    hmac_stub u_hmac (
-        .clk(clk), .rst_n(rst_n), .start(hmac_start), .key(hmac_key),
-        .msg_len(hmac_len), .busy(hmac_busy), .done(hmac_done), .err(hmac_err),
-        .mac(hmac_mac), .msg_idx(hmac_msg_idx), .msg_blk(hmac_msg_blk));
-`else
-    wire         ah_init, ah_next, ah_ready, ah_dv;
-    wire [511:0] ah_block;
-    wire [255:0] ah_digest;
-    pilot_hmac #(.MAX_LEN(MAX_FRAME_BYTES)) u_hmac (
-        .clk(clk), .rst_n(rst_n), .start(hmac_start), .key(hmac_key),
-        .msg_len(hmac_len), .busy(hmac_busy), .done(hmac_done), .err(hmac_err),
-        .mac(hmac_mac), .msg_idx(hmac_msg_idx), .msg_blk(hmac_msg_blk),
-        .sha_init(ah_init), .sha_next(ah_next), .sha_block(ah_block),
-        .sha_ready(ah_ready), .sha_digest(ah_digest));
-    sha256_core u_sha_auth (
-        .clk(clk), .reset_n(rst_n), .init(ah_init), .next(ah_next), .mode(1'b1),
-        .block(ah_block), .ready(ah_ready), .digest(ah_digest), .digest_valid(ah_dv));
-`endif
+    pilot_siv_tag #(.MAXLEN(MAX_FRAME_BYTES - 16)) u_tag (
+        .clk(clk), .rst_n(rst_n),
+        .kgk0(mac_key_s0[255:128]),     // K_req_0
+        .kgk1(mac_key_s1[255:128]),     // K_req_1
+        .kgk2(mac_key_s0[127:0]),       // K_rsp_0
+        .kgk3(mac_key_s1[127:0]),       // K_rsp_1
+        .ready(tag_ready), .busy(tag_busy),
+        .start(tag_start), .kid(tag_kid), .len(tag_len),
+        .beat_valid(tag_feed), .beat_data(tag_beat_data),
+        .tag_valid(tag_done), .tag(tag_out));
 
-    // Received TAG and SEQ of the request being authenticated (S_AUTH).
-    // TAG = ibuf[86 + 8P .. +15]. Only read in S_AUTH, which S_PARSE enters
-    // only with P <= MAX_PAYLOAD_WORDS, so it is selected by P over that range
-    // (a (MAX_PAYLOAD_WORDS+1)-way mux per byte instead of a whole-buffer mux);
-    // it reads 0 for any larger P. Every index is inside ibuf:
-    // 86 + 8*MAX_PAYLOAD_WORDS + 15 < MAX_FRAME_BYTES by MAX_PAYLOAD_WORDS'
-    // definition.
-    logic [127:0] rx_tag;
+    // Received TAG of the request (S_AUTH): bytes T..T+15, T = 86 + 8P, so
+    // T mod 64 = 8q + 6 for q = T[5:3] -- an 8-way select out of the two
+    // captured words (no buffer-wide mux).
+    wire  [1023:0] rx_win = {rx_wa, rx_wb};
+    logic [127:0]  rx_tag;
     always_comb begin
         rx_tag = '0;
-        for (int p = 0; p <= MAX_PAYLOAD_WORDS; p++)
-            if (req_payload_size == p)
-                for (int b = 0; b < 16; b++)
-                    rx_tag[(15 - b)*8 +: 8] = ibuf[REQ_HDR_BYTES + 8 * p + b];
+        for (int q = 0; q < 8; q++)
+            if (tag_len[5:3] == q[2:0])
+                rx_tag = rx_win[1023 - 8*(8*q + 6) -: 128];
     end
-    wire [31:0] rx_seq   = {ibuf[42], ibuf[43], ibuf[44], ibuf[45]};
-    wire        rx_srv1  = (hdr_sender_rank == RANK_SERVER1);
-    wire [31:0] last_seq = rx_srv1 ? last_seq_s1 : last_seq_s0;
-    wire        tag_ok   = !hmac_err && (hmac_mac[255:128] == rx_tag);
-    wire        seq_ok   = (rx_seq > last_seq);
+    wire [31:0] rx_seq   = {`HB(42), `HB(43), `HB(44), `HB(45)};
+    // TIMING (2026-11-27): the S_AUTH decision used an 8-way select, a
+    // 128-bit compare and a 32-bit compare in front of the FSM (12 LUT
+    // levels). Each input is now registered; the decision is taken the cycle
+    // after tag_done (tag_done_r), when tag_ok_r compares the held tag.
+    // The decision waits for BOTH the tag (auth_td: tag_done seen, the cycle
+    // after) and the received TAG (rx_v[2]: its last word captured, then
+    // rx_tag_r, then tag_ok). Found by the proof (2026-11-27): deciding the
+    // cycle after tag_done compared a stale rx_tag_r when the engine
+    // finished within 2 cycles of the last beat (the real engine takes 18,
+    // the formal stand-in any number) and accepted a request with a wrong
+    // TAG.
+    logic       rx_srv1, seq_ok, tag_ok, auth_td;
+    logic [2:0] rx_v;
+    logic [127:0] rx_tag_r;
+    wire        auth_go = auth_td && rx_v[2];
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) begin rx_srv1 <= 1'b0; seq_ok <= 1'b0; tag_ok <= 1'b0; auth_td <= 1'b0; rx_v <= '0; rx_tag_r <= '0; end
+        else begin
+            rx_tag_r   <= rx_tag;
+            rx_srv1    <= (hdr_sender_rank == RANK_SERVER1);
+            seq_ok     <= (rx_seq > ((hdr_sender_rank == RANK_SERVER1) ? last_seq_s1 : last_seq_s0));
+            tag_ok     <= (tag_out == rx_tag_r);
+            if (state != S_AUTH) begin auth_td <= 1'b0; rx_v <= '0; end
+            else begin
+                if (tag_done) auth_td <= 1'b1;
+                rx_v <= {rx_v[1:0], rx_v[0] | (rq_fd_v && rq_fd_i == tag_nbeat)};
+            end
+        end
+
 
     // =========================================================================
     // Input mux
@@ -494,7 +579,16 @@ module pilot_switch_top #(
     // transition, but must NOT assert tready there: it has no write path into
     // ibuf, so a beat accepted in S_IDLE would be silently dropped. The master
     // holds tdata/tvalid until tready, so nothing is lost by waiting one cycle.
-    wire in_accept = (state == S_INGEST);
+    //
+    // S_DISCARD must accept too (fixed 2026-11-25). It used to wait for
+    // in_tvalid && in_tlast with tready low, so the master never advanced
+    // past the beat it was holding: an oversized frame with two or more beats
+    // left hung the switch for good, and one with exactly one beat left had
+    // that tail taken as the start of the next frame. Found by the mutant
+    // differential simulation (mcy_simdecide/) with a 320-byte frame at
+    // MAX_FRAME_BYTES 256; the earlier benches drove beats without waiting
+    // for tready.
+    wire in_accept = (state == S_INGEST) || (state == S_DISCARD);
     assign s0_tready = in_accept && (in_port == 2'd0);
     assign s1_tready = in_accept && (in_port == 2'd1);
     assign s2_tready = in_accept && (in_port == 2'd2);
@@ -505,13 +599,14 @@ module pilot_switch_top #(
     logic [DATA_W-1:0] out_tdata_r;
     logic [KEEP_W-1:0] out_tkeep_r;
     logic              out_tlast_r, out_tvalid_r, out_tready_w;
+    logic              out_run;        // output engine active (from response start / forward)
 
     always_comb begin
         m0_tdata='0; m0_tkeep='0; m0_tlast=0; m0_tvalid=0;
         m1_tdata='0; m1_tkeep='0; m1_tlast=0; m1_tvalid=0;
         m2_tdata='0; m2_tkeep='0; m2_tlast=0; m2_tvalid=0;
         out_tready_w = 0;
-        if (state == S_OUTPUT) begin
+        if (out_run) begin
             case (out_port)
                 2'd0: begin m0_tdata=out_tdata_r; m0_tkeep=out_tkeep_r;
                             m0_tlast=out_tlast_r; m0_tvalid=out_tvalid_r;
@@ -528,13 +623,264 @@ module pilot_switch_top #(
     end
 
     // =========================================================================
-    // Byte write helpers
+    // Ingest: beat k -> ibuf word k (whole beats only, see INGRESS REQUIREMENT)
     // =========================================================================
-    integer _i;
+    wire       in_keep_full   = &in_tkeep;
+    wire       in_keep_contig = ((in_tkeep & ~(in_tkeep >> 1)) & {1'b0, {(KEEP_W-1){1'b1}}}) == '0;
+    wire       in_keep_ok     = in_tlast ? in_keep_contig : in_keep_full;
+    // wr_byte is a multiple of 64 while beats arrive: the beat fits iff its
+    // word index is below WORDS (a constant compare, no adder)
+    wire       in_fits        = (wr_byte[CNT_W-1:6] < WORDS);
+    // TIMING: a full beat adds 64 to wr_byte; the last beat's byte count (a
+    // 64-bit popcount) is taken from the registered tkeep in S_PARSE.
+    // The last beat's kept bytes are contiguous from byte 0 (a thermometer
+    // code t[i] = last_keep[63-i] = (i < n)), so n is decoded directly: bit j
+    // of n is set iff n lies in some [(2m+1)2^j, (2m+2)2^j) -- a 32-input OR
+    // per bit instead of a 64-bit popcount. (A malformed tkeep gives a wrong
+    // n, but that frame is dropped: ing_bad.)
+    logic [KEEP_W-1:0] last_keep;
+    wire  [7:0] last_nb;
+    assign last_nb[7] = 1'b0;
+    assign last_nb[6] = last_keep[0];                 // n = 64
+    for (genvar j = 0; j < 6; j++) begin : g_nb
+        wire [31:0] terms;
+        for (genvar m = 0; m < 32; m++) begin : g_t
+            localparam integer A = (2*m + 1) * (1 << j) - 1;
+            localparam integer B = (2*m + 2) * (1 << j) - 1;
+            if (A < 64) begin : g_in
+                assign terms[m] = last_keep[63 - A] & ~last_keep[63 - B];
+            end else begin : g_out
+                assign terms[m] = 1'b0;
+            end
+        end
+        assign last_nb[j] = |terms;
+    end
+    // TIMING: the RAM write and the header capture do not wait for the tkeep
+    // and size checks -- a frame that fails them is dropped and its words are
+    // never read (an oversized frame's write wraps onto stale words only).
+    assign ib_we = (state == S_INGEST) && in_tvalid;
+    logic [1:0] ing_b;                     // beats taken so far (saturates at 2)
+    logic       ing_bad;                   // a beat of this frame broke the INGRESS REQUIREMENT
+    assign ib_wa = wr_byte[WA_W+5:6];
+    assign ib_wd = in_tdata;
+
+    // =========================================================================
+    // Response byte packer
+    // =========================================================================
+    // The FSM issues ONE registered command per cycle; the packer executes it
+    // the next cycle, so commands take effect in issue order:
+    //   clear  empty the accumulator, restart the word counters
+    //   push   append pk_cmd_len (1..64) bytes, left-aligned in pk_cmd_data
+    //          (bytes past the length zero); each completed word goes to
+    //          obuf_mem and, if it lies wholly before byte L, to the tag
+    //   tail   give the tag engine the partial word holding byte L-1 (if any)
+    //   flush  write the partial last word (zero-padded) to obuf_mem
+    logic          pk_cmd_clear, pk_cmd_push, pk_cmd_tail, pk_cmd_flush;
+    logic [511:0]  pk_cmd_data;
+    logic [6:0]    pk_cmd_len;
+    logic [511:0]  pk_acc;                 // bytes 0 .. pk_n-1 pending, rest zero
+    logic [5:0]    pk_n;
+    logic [WA_W:0] pk_wi;                  // words produced
+    logic [WA_W:0] pk_wa;                  // words written to obuf_mem
+    logic [WA_W-1:0] pk_o_a;
+    logic [13:0]   rsp_len;                // L = 102 + 8P + 52*bmt_count
+    wire  [1023:0] pk_sh   = {pk_cmd_data, 512'b0} >> {pk_n, 3'b000};
+    wire  [1023:0] pk_wide = {pk_acc, 512'b0} | pk_sh;
+    wire  [6:0]    pk_tot  = {1'b0, pk_n} + pk_cmd_len;
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) begin
+            pk_acc <= '0; pk_n <= '0; pk_wi <= '0; pk_wa <= '0;
+            pk_o_v <= 1'b0; pk_o_ram <= 1'b0; pk_o_tag <= 1'b0; pk_o_d <= '0; pk_o_a <= '0;
+        end else begin
+            pk_o_v <= 1'b0;
+            if (pk_o_v && pk_o_ram) pk_wa <= pk_wa + 1'b1;
+            if (pk_cmd_clear) begin
+                pk_acc <= '0; pk_n <= '0; pk_wi <= '0; pk_wa <= '0;
+            end else if (pk_cmd_push) begin
+                if (pk_tot >= 7'd64) begin
+                    pk_o_v   <= 1'b1; pk_o_ram <= 1'b1;
+                    pk_o_tag <= ({{(13-WA_W){1'b0}}, pk_wi} < {6'd0, rsp_len[13:6]});
+                    pk_o_d   <= pk_wide[1023:512]; pk_o_a <= pk_wi[WA_W-1:0];
+                    pk_wi    <= pk_wi + 1'b1;
+                    pk_acc   <= pk_wide[511:0];
+                end else
+                    pk_acc   <= pk_wide[1023:512];
+                pk_n <= pk_tot[5:0];
+            end else if (pk_cmd_tail) begin
+                if (pk_n != 6'd0) begin
+                    pk_o_v <= 1'b1; pk_o_ram <= 1'b0; pk_o_tag <= 1'b1; pk_o_d <= pk_acc;
+                end
+            end else if (pk_cmd_flush) begin
+                if (pk_n != 6'd0) begin
+                    pk_o_v <= 1'b1; pk_o_ram <= 1'b1; pk_o_tag <= 1'b0; pk_o_d <= pk_acc;
+                    pk_o_a <= pk_wi[WA_W-1:0]; pk_wi <= pk_wi + 1'b1;
+                    pk_acc <= '0; pk_n <= '0;
+                end
+            end
+        end
+    assign ob_we = pk_o_v && pk_o_ram;
+    assign ob_wa = pk_o_a;
+    assign ob_wd = pk_o_d;
+
+    // =========================================================================
+    // Output engine: reads obuf (response) or ibuf (forwarded frame) a word at
+    // a time, one beat per cycle under m*_tready. A response's word is read
+    // only once the packer has written it (o_rd < pk_wa), so the response
+    // streams while it is still being built; the beat holding the RTAG goes
+    // out after the RTAG is written.
+    // =========================================================================
+    logic          o_start;                // FSM: restart the pointers (pulse)
+    logic          o_src_ib;               // FSM: 1 = forward ibuf, 0 = response
+    logic [WA_W:0] o_nw;                   // FSM: words to send
+    logic [WA_W:0] o_rd, o_sent;           // words read / accepted
+    logic          o_f;                    // a read is in flight (data next cycle)
+    logic [WA_W:0] o_fi;
+    logic          o_b_v, o_b_l;           // skid word
+    logic [511:0]  o_b_d;
+    logic [63:0]   o_b_k;
+    wire  [WA_W:0] o_avail = o_src_ib ? o_nw : pk_wa;
+    wire           o_take  = out_tvalid_r && out_tready_w;
+    wire           o_free  = !out_tvalid_r || out_tready_w;
+    wire           o_done  = out_run && (o_sent == o_nw);
+    // the word arriving from the RAM this cycle (read issued last cycle)
+    wire  [511:0]  o_a_d   = o_src_ib ? ib_rd : ob_rd;
+    wire           o_a_l   = (o_fi == o_nw - 1'b1);
+    wire  [63:0]   o_a_k   = (o_a_l && obuf_len[5:0] != 6'd0) ? ~({64{1'b1}} >> obuf_len[5:0]) : {64{1'b1}};
+    wire           o_b_next = o_free ? (o_b_v && o_f) : (o_b_v || o_f);
+    wire           o_issue = out_run && !o_start && (o_rd < o_nw) && (o_rd < o_avail) && !o_b_next;
+    assign ob_ra = o_rd[WA_W-1:0];
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) begin
+            o_rd <= '0; o_sent <= '0; o_f <= 1'b0; o_fi <= '0;
+            o_b_v <= 1'b0; o_b_l <= 1'b0; o_b_d <= '0; o_b_k <= '0;
+            out_tvalid_r <= 1'b0; out_tdata_r <= '0; out_tkeep_r <= '0; out_tlast_r <= 1'b0;
+        end else if (o_start || !out_run) begin
+            o_rd <= '0; o_sent <= '0; o_f <= 1'b0; o_b_v <= 1'b0; out_tvalid_r <= 1'b0;
+        end else begin
+            if (o_take) o_sent <= o_sent + 1'b1;
+            o_f <= o_issue;
+            if (o_issue) begin o_fi <= o_rd; o_rd <= o_rd + 1'b1; end
+            if (o_free) begin
+                if (o_b_v) begin
+                    out_tdata_r <= o_b_d; out_tkeep_r <= o_b_k; out_tlast_r <= o_b_l; out_tvalid_r <= 1'b1;
+                    o_b_v <= o_f;
+                    if (o_f) begin o_b_d <= o_a_d; o_b_k <= o_a_k; o_b_l <= o_a_l; end
+                end else if (o_f) begin
+                    out_tdata_r <= o_a_d; out_tkeep_r <= o_a_k; out_tlast_r <= o_a_l; out_tvalid_r <= 1'b1;
+                end else
+                    out_tvalid_r <= 1'b0;
+            end else if (o_f) begin
+                o_b_v <= 1'b1; o_b_d <= o_a_d; o_b_k <= o_a_k; o_b_l <= o_a_l;
+            end
+        end
+
+    // ibuf read port: request tag feed (S_AUTH), payload copy (S_BUILD_HDR /
+    // S_COPY_EF), forwarding (output engine)
+    logic [7:0] cp_rd;                     // payload copy: next ibuf word to read
+    always_comb begin
+        if (state == S_AUTH)                                   ib_ra = rq_fd_k[WA_W-1:0];
+        else if (state == S_BUILD_HDR || state == S_COPY_EF)   ib_ra = cp_rd[WA_W-1:0];
+        else                                                   ib_ra = o_rd[WA_W-1:0];
+    end
+
+    // Response header (bytes 0..101), from the parsed request
+    logic [31:0] cur_rseq;
+    wire  [15:0] dst_rank_w  = (hdr_sender_rank == RANK_SERVER0) ? RANK_SERVER1 : RANK_SERVER0;
+    wire  [31:0] env_tr_w    = req_bmt_count * 32'd3;
+    wire  [31:0] env_items_w = 32'd7 + req_payload_size + env_tr_w;
+    wire  [31:0] env_bytes_w = env_items_w << 3;
+    wire  [815:0] rsp_hdr = {
+        MAC_PREFIX, dst_rank_w[7:0],                 //  0.. 5 dst MAC
+        MAC_PREFIX, 8'h03,                           //  6..11 src MAC
+        ETHERTYPE,                                   // 12..13
+        PILOT_MAGIC, PILOT_VERSION, MSG_TYPE_VECTOR, // 14..19
+        PILOT_HEADER_LEN,                            // 20..21
+        hdr_sender_rank, dst_rank_w,                 // 22..25
+        hdr_tag, env_items_w, env_bytes_w,           // 26..37
+        FLAG_SWITCH_ENV,                             // 38..41
+        cur_rseq,                                    // 42..45 RSEQ
+        ENVELOPE_MAGIC,                              // 46..53
+        32'd0, req_payload_size,                     // 54..61 payload_size
+        32'd0, env_tr_w,                             // 62..69 trailer_words
+        48'd0, hdr_sender_rank,                      // 70..77 src_rank
+        48'd0, dst_rank_w,                           // 78..85 dst_rank
+        32'd0, hdr_tag,                              // 86..93 tag
+        32'd0, req_lane};                            // 94..101 lane
+    assign cur_rseq = ((out_port == 2'd1) ? resp_seq_s1 : resp_seq_s0) + 32'd1;
+
+    // payload copy: obuf byte 102 + x = ibuf byte 86 + x, so chunk k (64
+    // bytes) = ibuf word 1+k bytes 22..63 then word 2+k bytes 0..21
+    logic [511:0]     cp_prev;
+    logic [CNT_W-1:0] cp_rem;              // payload chunks still to copy (64 bytes each, last cp_tl)
+    wire  [511:0]     cp_chunk = {cp_prev[335:0], ib_rd[511:336]};
+    // TIMING: the last chunk's length and mask are registered from the
+    // payload size (stable from S_PARSE); a chunk is 64 bytes unless last.
+    logic [6:0]       cp_tl;
+    logic [511:0]     cp_tmask;
+    logic [CNT_W-1:0] cp_nch;
+    always_ff @(posedge clk) begin
+        cp_tl    <= (req_payload_size[2:0] == 3'd0) ? 7'd64 : {req_payload_size[2:0], 3'b000};
+        cp_tmask <= ~({512{1'b1}} >> {((req_payload_size[2:0] == 3'd0) ? 7'd64 : {req_payload_size[2:0], 3'b000}), 3'b000});
+        cp_nch   <= (req_payload_size + 32'd7) >> 3;
+    end
+    wire              cp_last  = (cp_rem == 1);
+    wire  [6:0]       cp_len   = cp_last ? cp_tl : 7'd64;
+    wire  [511:0]     cp_mask  = cp_last ? cp_tmask : {512{1'b1}};
+    logic             bh_step;
+
+    // Parse checks, registered (TIMING, 2026-11-27): computed every cycle from
+    // the header registers and ibuf_len, which are stable from the last beat
+    // on; S_PARSE acts in its second cycle (parse_step), on these.
+    logic [1:0]  parse_step;
+    logic        pf_runt, pf_req, pf_psz_bad;
+    logic [13:0] pf_t;
+    logic [7:0]  pf_tnb;
+    logic [WA_W:0] pf_fwd_nw;
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) begin
+            pf_runt <= 1'b0; pf_req <= 1'b0; pf_psz_bad <= 1'b0; pf_t <= '0; pf_tnb <= '0; pf_fwd_nw <= '0;
+        end else begin
+            automatic logic [15:0] sr, rr;
+            automatic logic [31:0] psz;
+            automatic logic [13:0] t;
+            sr  = {`HB(22), `HB(23)};
+            rr  = {`HB(24), `HB(25)};
+            psz = {`HB(82), `HB(83), `HB(84), `HB(85)};
+            t   = 14'(REQ_HDR_BYTES + psz * 8);
+            pf_runt    <= (ibuf_len < MIN_ROUTE_BYTES);
+            pf_req     <= (ibuf_len >= REQ_HDR_BYTES)
+                          && ((sr == RANK_SERVER0) || (sr == RANK_SERVER1))
+                          && ((rr == RANK_SERVER0) || (rr == RANK_SERVER1))
+                          && `HB(19) == MSG_TYPE_VECTOR && `HB(41) & 8'h01
+                          && {`HB(46), `HB(47), `HB(48), `HB(49), `HB(50), `HB(51), `HB(52), `HB(53)} == REQUEST_MAGIC;
+            pf_psz_bad <= (psz > MAX_PAYLOAD_WORDS) || (REQ_HDR_BYTES + psz * 8 + TAG_BYTES > ibuf_len);
+            pf_t       <= t;
+            pf_tnb     <= 8'((t + 14'd63) >> 6);
+            pf_fwd_nw  <= (ibuf_len + 7'd63) >> 6;
+        end
+
+    // Response length and its derived counts, registered (TIMING): from the
+    // parsed request fields, stable from S_PARSE on.
+    logic [13:0]   rl_l;
+    logic [7:0]    rl_nb;
+    logic [WA_W:0] rl_nw;
+    logic [31:0]   rl_real, rl_pad;
+    always_ff @(posedge clk or negedge rst_n)
+        if (!rst_n) begin rl_l <= '0; rl_nb <= '0; rl_nw <= '0; rl_real <= '0; rl_pad <= '0; end
+        else begin
+            automatic logic [13:0] l;
+            l       = 14'(102 + req_payload_size * 8 + req_bmt_count * 52);
+            rl_l    <= l;
+            rl_nb   <= 8'((l + 14'd63) >> 6);
+            rl_nw   <= (l + 14'd16 + 14'd63) >> 6;
+            rl_real <= bmt_need;                          // min(raw, padded)
+            rl_pad  <= req_bmt_count - bmt_need;
+        end
 
     // =========================================================================
     // Main FSM
     // =========================================================================
+    logic [1:0] rt_ph;                     // S_OUTPUT phase (response): 1 wait RTAG, 2 flush, 3 send
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             state        <= S_IDLE;
@@ -544,40 +890,80 @@ module pilot_switch_top #(
             ibuf_len     <= '0;
             obuf_len     <= '0;
             obuf_wr      <= '0;
-            out_byte_ptr <= '0;
             copy_idx     <= '0;
             bmt_idx      <= '0;
             is_request   <= 0;
             pop_s0_r     <= 0;
             pop_s1_r     <= 0;
-            out_tvalid_r <= 0;
-            out_tdata_r  <= '0;
-            out_tkeep_r  <= '0;
-            out_tlast_r  <= 0;
             oversize_drops <= '0;
             runt_drops     <= '0;
             unprovisioned_drops <= '0;
             auth_drops   <= '0;
+            starved_drops <= '0;
             replay_drops <= '0;
+            malformed_drops <= '0;
             last_seq_s0  <= '0;
             last_seq_s1  <= '0;
             resp_seq_s0  <= '0;
             resp_seq_s1  <= '0;
-            hmac_start   <= 1'b0;
-            hmac_key     <= '0;
-            hmac_len     <= '0;
+            tag_start    <= 1'b0;
+            tag_kid      <= '0;
+            tag_len      <= '0;
+            tag_beat     <= '0;
+            tag_nbeat    <= '0;
+            rtag_pending <= 1'b0;
+            rq_fd_v      <= 1'b0;
+            rq_fd_k      <= '0;
+            rq_fd_i      <= '0;
+            rx_wa        <= '0;
+            rx_wb        <= '0;
+            hdr_w0       <= '0;
+            hdr_w1       <= '0;
+            pk_cmd_clear <= 1'b0;
+            pk_cmd_push  <= 1'b0;
+            pk_cmd_tail  <= 1'b0;
+            pk_cmd_flush <= 1'b0;
+            pk_cmd_data  <= '0;
+            pk_cmd_len   <= '0;
+            rsp_len      <= '0;
+            out_run      <= 1'b0;
+            o_start      <= 1'b0;
+            o_src_ib     <= 1'b0;
+            o_nw         <= '0;
+            cp_prev      <= '0;
+            cp_rem       <= '0;
+            cp_rd        <= 8'd1;
+            bh_step      <= 1'b0;
+            rt_ph        <= '0;
+            parse_step   <= 2'd0;
+            last_keep    <= '0;
+            ing_b        <= 2'd0;
+            ing_bad      <= 1'b0;
+            pop_real_left <= '0;
+            pop_pad_left <= '0;
         end else begin
             pop_s0_r <= 0;
             pop_s1_r <= 0;
-            hmac_start <= 1'b0;
+            tag_start <= 1'b0;
+            if (tag_feed) tag_beat <= tag_beat + 8'd1;
+            pk_cmd_clear <= 1'b0;
+            pk_cmd_push  <= 1'b0;
+            pk_cmd_tail  <= 1'b0;
+            pk_cmd_flush <= 1'b0;
+            o_start      <= 1'b0;
+            // request feed, data stage: capture the words around the TAG
+            rq_fd_v <= 1'b0;
+            if (rq_fd_v && rq_fd_i == {1'b0, tag_len[13:6]})          rx_wa <= ib_rd;
+            if (rq_fd_v && rq_fd_i == {1'b0, tag_len[13:6]} + 8'd1)   rx_wb <= ib_rd;
 
             case (state)
 
             // =================================================================
             S_IDLE: begin
                 wr_byte      <= '0;
+                ing_b        <= 2'd0;
+                ing_bad      <= 1'b0;
                 ibuf_len     <= '0;
-                out_tvalid_r <= 0;
 
                 if (s0_tvalid)      begin in_port <= 2'd0; state <= S_INGEST; end
                 else if (s1_tvalid) begin in_port <= 2'd1; state <= S_INGEST; end
@@ -587,56 +973,34 @@ module pilot_switch_top #(
             // =================================================================
             S_INGEST: begin
                 if (in_tvalid) begin
-                    // OVERSIZED FRAME GUARD.
-                    //
-                    // Ingest was previously unbounded: a frame longer than
-                    // MAX_FRAME_BYTES kept writing, and wr_byte is only
-                    // ADDR_W bits, so it WRAPPED rather than saturating --
-                    // byte MAX_FRAME_BYTES landed at ibuf[0], overwriting the
-                    // header the parser was about to read. ibuf_len wrapped
-                    // with it. At the production 8192 that is reachable from
-                    // the wire with a jumbo frame, which is under active
-                    // consideration for this design because the 4454-byte
-                    // output already exceeds the 1500-byte MTU.
-                    //
-                    // Found by pilot_switch.sby: a_ingest_in_range failed at
-                    // step 7 on a six-beat frame, 384 bytes into a 256-byte
-                    // buffer at the reduced proof size.
-                    //
-                    // The frame is discarded rather than truncated. Truncating
-                    // would hand the parser a partial header and let it act on
-                    // whatever the length fields happened to contain.
-                    if (wr_byte + KEEP_W > MAX_FRAME_BYTES) begin
+                    if (ing_b == 2'd0) hdr_w0 <= in_tdata;
+                    if (ing_b == 2'd1) hdr_w1 <= in_tdata;
+                    if (ing_b != 2'd2) ing_b <= ing_b + 2'd1;
+                    // MALFORMED tkeep (see INGRESS REQUIREMENT): drop the frame.
+                    // OVERSIZED FRAME GUARD: a beat that does not fit drops the
+                    // frame (discarded rather than truncated: a truncated frame
+                    // would hand the parser a partial header). With whole beats
+                    // the guard is exact.
+                    // TIMING: a bad tkeep only sets ing_bad; the frame is dropped
+                    // in S_PARSE (its words are never read), so the 64-bit
+                    // check is not in front of the FSM.
+                    if (!in_keep_ok) ing_bad <= 1'b1;
+                    if (!in_fits) begin
                         oversize_drops <= oversize_drops + 1;
-                        state          <= in_tlast ? S_IDLE : S_DISCARD;
+                        if (in_tlast) state <= S_IDLE; else state <= S_DISCARD;
                     end else begin
-                    for (_i = 0; _i < KEEP_W; _i++) begin
-                        if (in_tkeep[KEEP_W-1-_i])
-                            ibuf[wr_byte + _i] <= in_tdata[(KEEP_W-1-_i)*8 +: 8];
-                    end
-                    begin
-                        automatic int vb;
-                        vb = 0;
-                        for (int i = 0; i < KEEP_W; i++)
-                            if (in_tkeep[i]) vb++;
-                        wr_byte <= wr_byte + vb[CNT_W-1:0];
-                    end
-                    if (in_tlast) begin
-                        begin
-                            automatic int vb;
-                            vb = 0;
-                            for (int i = 0; i < KEEP_W; i++)
-                                if (in_tkeep[i]) vb++;
-                            ibuf_len <= wr_byte + vb[CNT_W-1:0];
-                        end
-                        state <= S_PARSE;
-                    end
+                        // ibuf_mem write: ib_we (above)
+                        if (in_tlast) begin
+                            last_keep <= in_tkeep;        // ibuf_len = wr_byte + its count (S_PARSE)
+                            state     <= S_PARSE;
+                        end else
+                            wr_byte <= wr_byte + KEEP_W;
                     end
                 end
             end
 
             // =================================================================
-            // Consume the rest of an oversized frame and emit nothing. Without
+            // Consume the rest of a dropped frame and emit nothing. Without
             // this the next beat would be taken as the start of a new frame
             // and the tail of the old one parsed as a header.
             // =================================================================
@@ -646,12 +1010,16 @@ module pilot_switch_top #(
             end
 
             // =================================================================
-            S_PARSE: begin
-                hdr_msg_type      <= ibuf[19];
-                hdr_sender_rank   <= {ibuf[22], ibuf[23]};
-                hdr_receiver_rank <= {ibuf[24], ibuf[25]};
-                hdr_tag           <= {ibuf[26], ibuf[27], ibuf[28], ibuf[29]};
-                hdr_flags         <= {ibuf[38], ibuf[39], ibuf[40], ibuf[41]};
+            S_PARSE: if (parse_step != 2'd2) begin
+                if (parse_step == 2'd0) ibuf_len <= wr_byte + last_nb;
+                parse_step <= parse_step + 2'd1;
+            end else begin
+                parse_step        <= 2'd0;
+                hdr_msg_type      <= `HB(19);
+                hdr_sender_rank   <= {`HB(22), `HB(23)};
+                hdr_receiver_rank <= {`HB(24), `HB(25)};
+                hdr_tag           <= {`HB(26), `HB(27), `HB(28), `HB(29)};
+                hdr_flags         <= {`HB(38), `HB(39), `HB(40), `HB(41)};
 
                 begin
                     automatic logic [15:0] sr;
@@ -659,38 +1027,29 @@ module pilot_switch_top #(
                     automatic logic [7:0] mt;
                     automatic logic [31:0] fl;
                     automatic logic [63:0] pw0;
-                    sr = {ibuf[22], ibuf[23]};
-                    rr = {ibuf[24], ibuf[25]};
-                    mt = ibuf[19];
-                    fl = {ibuf[38], ibuf[39], ibuf[40], ibuf[41]};
-                    pw0 = {ibuf[46], ibuf[47], ibuf[48], ibuf[49], ibuf[50], ibuf[51], ibuf[52], ibuf[53]};
+                    automatic logic [31:0] psz;
+                    sr  = {`HB(22), `HB(23)};
+                    rr  = {`HB(24), `HB(25)};
+                    mt  = `HB(19);
+                    fl  = {`HB(38), `HB(39), `HB(40), `HB(41)};
+                    pw0 = {`HB(46), `HB(47), `HB(48), `HB(49), `HB(50), `HB(51), `HB(52), `HB(53)};
+                    psz = {`HB(82), `HB(83), `HB(84), `HB(85)};
 
-                    // Functions from pilot_pkg inlined by hand.
-                    //
-                    // Yosys inlines SV functions into scopes named like
-                    //     is_server_rank$func$pilot_switch_top.sv:412$15429
-                    // and those names do not survive MCY's export: write_verilog
-                    // dies with an internal assertion (count_id(wire->name)==0),
-                    // write_rtlil produces "used but has no driver" warnings, and
-                    // port connections into the property module are silently
-                    // dropped -- the counterexample VCD showed
-                    // pilot_switch_top.m0_tvalid = 1 while u_props.m0_tvalid = 0
-                    // on the UNMUTATED design.
-                    //
-                    // The three functions are one-liners, so inlining them costs
-                    // nothing and removes the mangled scopes entirely.
-                    if (ibuf_len < MIN_ROUTE_BYTES) begin
+                    // (pilot_pkg functions inlined by hand: Yosys's mangled
+                    // function scopes do not survive MCY's export.)
+                    if (ing_bad) begin
+                        malformed_drops <= malformed_drops + 1;
+                        is_request <= 0;
+                        state      <= S_IDLE;
+                    end else if (pf_runt) begin
                         // Runt: not even the receiver rank arrived. Drop.
                         runt_drops <= runt_drops + 1;
                         is_request <= 0;
                         state      <= S_IDLE;
-                    end else if (ibuf_len >= REQ_HDR_BYTES &&
-                        ((sr == RANK_SERVER0) || (sr == RANK_SERVER1)) &&
-                        ((rr == RANK_SERVER0) || (rr == RANK_SERVER1)) &&
-                        mt == MSG_TYPE_VECTOR && fl[0] && pw0 == REQUEST_MAGIC) begin
+                    end else if (pf_req) begin
 
                         is_request       <= 1;
-                        req_lane         <= {ibuf[66], ibuf[67], ibuf[68], ibuf[69]};
+                        req_lane         <= {`HB(66), `HB(67), `HB(68), `HB(69)};
                         // Store both counts:
                         //   req_bmt_count     = padded (for header + trailer size)
                         //   req_bmt_count_raw = original (for real FIFO pops)
@@ -699,14 +1058,14 @@ module pilot_switch_top #(
                         // always BMT_BUNDLE_SIZE entries. bmt_count=0 stays 0.
                         begin
                             automatic logic [31:0] raw_bmt;
-                            raw_bmt =  {ibuf[74], ibuf[75], ibuf[76], ibuf[77]};
+                            raw_bmt =  {`HB(74), `HB(75), `HB(76), `HB(77)};
                             req_bmt_count_raw <= raw_bmt;
                             if (BMT_BUNDLE_SIZE != 0 && raw_bmt != 32'd0)
                                 req_bmt_count <= BMT_BUNDLE_SIZE[31:0];
                             else
                                 req_bmt_count <= raw_bmt;
                         end
-                        req_payload_size <= {ibuf[82], ibuf[83], ibuf[84], ibuf[85]};
+                        req_payload_size <= psz;
                         out_port         <= (sr == RANK_SERVER0) ? 2'd1 : 2'd0;
                         obuf_wr          <= '0;
                         copy_idx         <= '0;
@@ -717,39 +1076,54 @@ module pilot_switch_top #(
                         // declared payload plus TAG exceeds what actually
                         // arrived (the copy would read stale ibuf -- bug 6;
                         // so would the TAG read).
-                        if (!keys_valid) begin
+                        if (!keys_valid || !tag_ready) begin
+                            // (tag_ready: the tag engine's power tables are
+                            // built once after reset, ~8.3 k cycles)
                             unprovisioned_drops <= unprovisioned_drops + 1;
                             state               <= S_IDLE;
-                        end else if ({ibuf[82], ibuf[83], ibuf[84], ibuf[85]} > MAX_PAYLOAD_WORDS
-                            || REQ_HDR_BYTES + {ibuf[82], ibuf[83], ibuf[84], ibuf[85]} * 8
-                               + TAG_BYTES > ibuf_len) begin
+                        end else if (pf_psz_bad) begin
                             oversize_drops <= oversize_drops + 1;
                             state          <= S_IDLE;
                         end else begin
-                            // Authenticate first: MAC over bytes 14 .. T-1,
-                            // T = 86 + payload*8, with the sender's key.
-                            hmac_start <= 1'b1;
-                            hmac_key   <= (sr == RANK_SERVER1) ? mac_key_s1 : mac_key_s0;
-                            hmac_len   <= 16'(REQ_HDR_BYTES - MAC_START
-                                              + {ibuf[82], ibuf[83], ibuf[84], ibuf[85]} * 8);
-                            state      <= S_AUTH;
+                            // Authenticate first: tag over bytes 14 .. T-1
+                            // (PH in place of 0..13), T = 86 + payload*8,
+                            // with the sender's request key.
+                            tag_start <= 1'b1;
+                            tag_kid   <= {1'b0, sr == RANK_SERVER1};
+                            tag_len   <= pf_t;
+                            tag_beat  <= '0;
+                            tag_nbeat <= pf_tnb;
+                            rq_fd_k <= '0;
+                            state   <= S_AUTH;
                         end
                     end else begin
+                        // forward the frame as it arrived
                         is_request   <= 0;
                         out_port     <= rr[1:0];
                         obuf_len     <= ibuf_len;
-                        out_byte_ptr <= '0;
+                        o_nw         <= pf_fwd_nw;
+                        o_src_ib     <= 1'b1;
+                        o_start      <= 1'b1;
+                        out_run      <= 1'b1;
+                        rt_ph        <= 2'd3;
                         state        <= S_OUTPUT;
                     end
                 end
             end
 
             // =================================================================
-            // Wait for the MAC. Serve only an authentic, fresh request; the
-            // SEQ high-water mark moves only on an authentic one.
+            // Feed the request to the tag engine and wait for its tag. Serve
+            // only an authentic, fresh request; the SEQ high-water mark moves
+            // only on an authentic one.
             // =================================================================
             S_AUTH: begin
-                if (hmac_done) begin
+                cp_rd <= 8'd1;                            // payload copy starts at word 1
+                if (rq_fd_k <= tag_nbeat) begin           // read words 0 .. nbeat
+                    rq_fd_v <= 1'b1;
+                    rq_fd_i <= rq_fd_k;
+                    rq_fd_k <= rq_fd_k + 8'd1;
+                end
+                if (auth_go) begin
                     if (!tag_ok) begin
                         auth_drops <= auth_drops + 1;
                         state      <= S_IDLE;
@@ -759,128 +1133,82 @@ module pilot_switch_top #(
                     end else begin
                         if (rx_srv1) last_seq_s1 <= rx_seq;
                         else         last_seq_s0 <= rx_seq;
-                        state <= S_BUILD_HDR;
+                        if (bmt_have) state <= S_BUILD_HDR;
+                        else          state <= S_WAIT_BMT;
                     end
                 end
             end
 
             // =================================================================
+            // Starvation guard (see starved_drops): wait for the triples, or
+            // drop when they can never come.
+            // =================================================================
+            S_WAIT_BMT: begin
+                cp_rd <= 8'd1;
+                if (bmt_have)
+                    state <= S_BUILD_HDR;
+                else if (src_fifo_full) begin
+                    starved_drops <= starved_drops + 1;
+                    state         <= S_IDLE;
+                end
+            end
+
+            // =================================================================
+            // Response: header (two pushes) while the first payload words are
+            // read. On entry (bh_step 0) the response length L is fixed, the
+            // tag engine is started with the destination's response key and
+            // the output engine is started.
+            // =================================================================
             S_BUILD_HDR: begin
-                begin
-                    automatic logic [15:0] dst_rank;
-                    automatic logic [47:0] dst_mac;
-                    automatic logic [47:0] src_mac;
-                    automatic logic [31:0] env_pl_size;
-                    automatic logic [31:0] env_tr_words;
-                    automatic logic [31:0] env_items;
-                    automatic logic [31:0] env_bytes;
-                    dst_rank = (hdr_sender_rank == RANK_SERVER0) ? RANK_SERVER1
-                                                                 : RANK_SERVER0;
-                    dst_mac  = {MAC_PREFIX, dst_rank[7:0]};
-                    src_mac = {MAC_PREFIX, 8'h03};
-                    env_pl_size = req_payload_size;
-                    // Trailer: bmt_count triples, each 52 bytes
-                    // But in the envelope word layout, trailer_words = bmt_count * 3
-                    // (for compatibility with software decoder)
-                    // Actually, the encrypted trailer is raw bytes, not 64-bit words.
-                    // The envelope sub-header still reports trailer_words for software.
-                    env_tr_words = req_bmt_count * 3;
-                    env_items = 32'd7 + env_pl_size + env_tr_words;
-                    env_bytes = env_items << 3;
-
-                    // Ethernet header
-                    obuf[0]  <= dst_mac[47:40]; obuf[1]  <= dst_mac[39:32];
-                    obuf[2]  <= dst_mac[31:24]; obuf[3]  <= dst_mac[23:16];
-                    obuf[4]  <= dst_mac[15:8];  obuf[5]  <= dst_mac[7:0];
-                    obuf[6]  <= src_mac[47:40]; obuf[7]  <= src_mac[39:32];
-                    obuf[8]  <= src_mac[31:24]; obuf[9]  <= src_mac[23:16];
-                    obuf[10] <= src_mac[15:8];  obuf[11] <= src_mac[7:0];
-                    obuf[12] <= ETHERTYPE[15:8]; obuf[13] <= ETHERTYPE[7:0];
-
-                    // Pilot header
-                    obuf[14] <= PILOT_MAGIC[31:24]; obuf[15] <= PILOT_MAGIC[23:16];
-                    obuf[16] <= PILOT_MAGIC[15:8];  obuf[17] <= PILOT_MAGIC[7:0];
-                    obuf[18] <= PILOT_VERSION;
-                    obuf[19] <= MSG_TYPE_VECTOR;
-                    obuf[20] <= PILOT_HEADER_LEN[15:8]; obuf[21] <= PILOT_HEADER_LEN[7:0];
-                    obuf[22] <= hdr_sender_rank[15:8];  obuf[23] <= hdr_sender_rank[7:0];
-                    obuf[24] <= dst_rank[15:8];         obuf[25] <= dst_rank[7:0];
-                    obuf[26] <= hdr_tag[31:24]; obuf[27] <= hdr_tag[23:16];
-                    obuf[28] <= hdr_tag[15:8];  obuf[29] <= hdr_tag[7:0];
-                    obuf[30] <= env_items[31:24]; obuf[31] <= env_items[23:16];
-                    obuf[32] <= env_items[15:8];  obuf[33] <= env_items[7:0];
-                    obuf[34] <= env_bytes[31:24]; obuf[35] <= env_bytes[23:16];
-                    obuf[36] <= env_bytes[15:8];  obuf[37] <= env_bytes[7:0];
-                    obuf[38] <= FLAG_SWITCH_ENV[31:24]; obuf[39] <= FLAG_SWITCH_ENV[23:16];
-                    obuf[40] <= FLAG_SWITCH_ENV[15:8];  obuf[41] <= FLAG_SWITCH_ENV[7:0];
-                    // RSEQ: next response number for this destination
-                    begin
-                        automatic logic [31:0] rseq;
-                        rseq = ((out_port == 2'd1) ? resp_seq_s1 : resp_seq_s0) + 32'd1;
-                        obuf[42] <= rseq[31:24]; obuf[43] <= rseq[23:16];
-                        obuf[44] <= rseq[15:8];  obuf[45] <= rseq[7:0];
-                        if (out_port == 2'd1) resp_seq_s1 <= rseq;
-                        else                  resp_seq_s0 <= rseq;
-                    end
-
-                    // Envelope sub-header
-                    obuf[46] <= ENVELOPE_MAGIC[63:56]; obuf[47] <= ENVELOPE_MAGIC[55:48];
-                    obuf[48] <= ENVELOPE_MAGIC[47:40]; obuf[49] <= ENVELOPE_MAGIC[39:32];
-                    obuf[50] <= ENVELOPE_MAGIC[31:24]; obuf[51] <= ENVELOPE_MAGIC[23:16];
-                    obuf[52] <= ENVELOPE_MAGIC[15:8];  obuf[53] <= ENVELOPE_MAGIC[7:0];
-
-                    // payload_size (64-bit)
-                    obuf[54] <= 8'h00; obuf[55] <= 8'h00; obuf[56] <= 8'h00; obuf[57] <= 8'h00;
-                    obuf[58] <= env_pl_size[31:24]; obuf[59] <= env_pl_size[23:16];
-                    obuf[60] <= env_pl_size[15:8];  obuf[61] <= env_pl_size[7:0];
-
-                    // trailer_words (64-bit)
-                    obuf[62] <= 8'h00; obuf[63] <= 8'h00; obuf[64] <= 8'h00; obuf[65] <= 8'h00;
-                    obuf[66] <= env_tr_words[31:24]; obuf[67] <= env_tr_words[23:16];
-                    obuf[68] <= env_tr_words[15:8];  obuf[69] <= env_tr_words[7:0];
-
-                    // src_rank (64-bit)
-                    obuf[70] <= 8'h00; obuf[71] <= 8'h00; obuf[72] <= 8'h00; obuf[73] <= 8'h00;
-                    obuf[74] <= 8'h00; obuf[75] <= 8'h00;
-                    obuf[76] <= hdr_sender_rank[15:8]; obuf[77] <= hdr_sender_rank[7:0];
-
-                    // dst_rank (64-bit)
-                    obuf[78] <= 8'h00; obuf[79] <= 8'h00; obuf[80] <= 8'h00; obuf[81] <= 8'h00;
-                    obuf[82] <= 8'h00; obuf[83] <= 8'h00;
-                    obuf[84] <= dst_rank[15:8]; obuf[85] <= dst_rank[7:0];
-
-                    // tag (64-bit)
-                    obuf[86] <= 8'h00; obuf[87] <= 8'h00; obuf[88] <= 8'h00; obuf[89] <= 8'h00;
-                    obuf[90] <= hdr_tag[31:24]; obuf[91] <= hdr_tag[23:16];
-                    obuf[92] <= hdr_tag[15:8];  obuf[93] <= hdr_tag[7:0];
-
-                    // lane (64-bit)
-                    obuf[94] <= 8'h00; obuf[95] <= 8'h00; obuf[96] <= 8'h00; obuf[97] <= 8'h00;
-                    obuf[98] <= req_lane[31:24]; obuf[99] <= req_lane[23:16];
-                    obuf[100] <= req_lane[15:8]; obuf[101] <= req_lane[7:0];
-
-                    obuf_wr  <= 102;
-                    copy_idx <= '0;
-                    state    <= S_COPY_EF;
+                if (!bh_step) begin
+                    rsp_len   <= rl_l;
+                    tag_start <= 1'b1;
+                    tag_kid   <= {1'b1, out_port == 2'd1};
+                    tag_len   <= rl_l;
+                    tag_beat  <= '0;
+                    tag_nbeat <= rl_nb;
+                    obuf_len  <= rl_l + 14'd16;
+                    o_nw      <= rl_nw;
+                    o_src_ib     <= 1'b0;
+                    o_start      <= 1'b1;
+                    out_run      <= 1'b1;
+                    pk_cmd_push  <= 1'b1;                 // header bytes 0..63
+                    pk_cmd_data  <= rsp_hdr[815 -: 512];
+                    pk_cmd_len   <= 7'd64;
+                    if (out_port == 2'd1) resp_seq_s1 <= cur_rseq;
+                    else                  resp_seq_s0 <= cur_rseq;
+                    cp_rd        <= 8'd2;                 // word 1 read this cycle (cp_rd was 1)
+                    bh_step      <= 1'b1;
+                end else begin
+                    pk_cmd_push  <= 1'b1;                 // header bytes 64..101
+                    pk_cmd_data  <= {rsp_hdr[303:0], 208'd0};
+                    pk_cmd_len   <= 7'd38;
+                    cp_prev      <= ib_rd;                // ibuf word 1
+                    cp_rd        <= 8'd3;                 // word 2 read this cycle
+                    cp_rem       <= cp_nch;
+                    obuf_wr      <= 102;
+                    copy_idx     <= '0;
+                    bh_step      <= 1'b0;
+                    state        <= S_COPY_EF;
                 end
             end
 
             // =================================================================
             S_COPY_EF: begin
-                if (copy_idx < req_payload_size) begin
-                    begin
-                        automatic int unsigned src_off;
-                        automatic int unsigned dst_off;
-                        src_off = 86 + (copy_idx * 8);
-                        dst_off = obuf_wr;
-                        for (int b = 0; b < 8; b++)
-                            obuf[dst_off + b] <= ibuf[src_off + b];
-                    end
-                    obuf_wr  <= obuf_wr + 8;
-                    copy_idx <= copy_idx + 1;
+                if (cp_rem != '0) begin
+                    pk_cmd_push <= 1'b1;
+                    pk_cmd_data <= cp_chunk & cp_mask;
+                    pk_cmd_len  <= cp_len;
+                    cp_prev     <= ib_rd;
+                    cp_rd       <= cp_rd + 8'd1;
+                    cp_rem      <= cp_rem - 1'b1;
+                    obuf_wr     <= obuf_wr + cp_len;
+                    copy_idx    <= copy_idx + 1;
                 end else begin
-                    bmt_idx <= '0;
-                    state   <= S_POP_BMT;
+                    bmt_idx       <= '0;
+                    pop_real_left <= rl_real;
+                    pop_pad_left  <= rl_pad;
+                    state         <= S_POP_BMT;
                 end
             end
 
@@ -889,98 +1217,69 @@ module pilot_switch_top #(
             // Each entry: IV (12B) + CT0 (16B) + CT1_hi (8B) + TAG (16B) = 52B
             // =================================================================
             S_POP_BMT: begin
-                if (bmt_idx < req_bmt_count) begin
-                    if (bmt_idx < req_bmt_count_raw) begin
+                if (pop_real_more || pop_pad_more) begin
+                    if (pop_real_more) begin
                         // --- Real triple: pop from destination FIFO ---
                         if (dst_pop_valid) begin
-                            begin
-                                automatic int unsigned off;
-                                off = obuf_wr;
-                                for (int b = 0; b < 12; b++)
-                                    obuf[off + b] <= dst_pop_iv[(11-b)*8 +: 8];
-                                for (int b = 0; b < 16; b++)
-                                    obuf[off + 12 + b] <= dst_pop_ct0[(15-b)*8 +: 8];
-                                for (int b = 0; b < 8; b++)
-                                    obuf[off + 28 + b] <= dst_pop_ct1[(15-b)*8 +: 8];
-                                for (int b = 0; b < 16; b++)
-                                    obuf[off + 36 + b] <= dst_pop_tag[(15-b)*8 +: 8];
-                            end
-                            if (out_port == 2'd1) pop_s1_r <= 1;
-                            else                  pop_s0_r <= 1;
-                            obuf_wr <= obuf_wr + 52;
-                            bmt_idx <= bmt_idx + 1;
+                            pk_cmd_push <= 1'b1;
+                            pk_cmd_data <= {dst_pop_iv, dst_pop_ct0, dst_pop_ct1[127:64], dst_pop_tag, 96'd0};
+                            pk_cmd_len  <= 7'd52;
+                            obuf_wr     <= obuf_wr + 52;
+                            bmt_idx     <= bmt_idx + 1;
+                            pop_real_left <= pop_real_left - 32'd1;
                         end
                         // else: FIFO empty, stall
                     end else begin
-                        // --- Padding: write 52 zero bytes ---
-                        begin
-                            automatic int unsigned off;
-                            off = obuf_wr;
-                            for (int b = 0; b < 52; b++)
-                                obuf[off + b] <= 8'h00;
-                        end
-                        obuf_wr <= obuf_wr + 52;
-                        bmt_idx <= bmt_idx + 1;
+                        // --- Padding: 52 zero bytes ---
+                        pk_cmd_push <= 1'b1;
+                        pk_cmd_data <= '0;
+                        pk_cmd_len  <= 7'd52;
+                        obuf_wr     <= obuf_wr + 52;
+                        bmt_idx     <= bmt_idx + 1;
+                        pop_pad_left <= pop_pad_left - 32'd1;
                     end
                 end else begin
-                    // Trailer done: MAC bytes 14 .. obuf_wr-1 with the
-                    // destination server's key, then append the RTAG.
-                    hmac_start <= 1'b1;
-                    hmac_key   <= (out_port == 2'd1) ? mac_key_s1 : mac_key_s0;
-                    hmac_len   <= 16'(obuf_wr - MAC_START);
-                    state      <= S_RMAC;
-                end
-            end
-
-            // =================================================================
-            S_RMAC: begin
-                if (hmac_done) begin
-                    for (int b = 0; b < 16; b++)
-                        obuf[obuf_wr + b] <= hmac_mac[255 - 8*b -: 8];
-                    obuf_len     <= obuf_wr + TAG_BYTES;
-                    out_byte_ptr <= '0;
+                    // Trailer done: the partial word before byte L goes to the
+                    // tag engine; the RTAG is appended when it is ready.
+                    pk_cmd_tail  <= 1'b1;
+                    rtag_pending <= 1'b1;
+                    rt_ph        <= 2'd1;
                     state        <= S_OUTPUT;
                 end
             end
 
             // =================================================================
+            S_RMAC: state <= S_IDLE;            // not entered since step 4a
+
+            // =================================================================
+            // Response: append the RTAG when ready, flush the last word, and
+            // wait for the output engine; forwarded frame: wait for the output.
+            // =================================================================
             S_OUTPUT: begin
-                if (!out_tvalid_r || out_tready_w) begin
-                    if (out_byte_ptr < obuf_len) begin
-                        begin
-                            automatic logic [CNT_W-1:0] remaining;
-                            automatic int unsigned nb;
-                            automatic logic [DATA_W-1:0] d;
-                            automatic logic [KEEP_W-1:0] k;
-                            remaining = obuf_len - out_byte_ptr;
-                            nb = (remaining >= KEEP_W) ? KEEP_W : remaining;
-                            d = '0;
-                            k = '0;
-                            for (int i = 0; i < KEEP_W; i++) begin
-                                if (i < nb) begin
-                                    d[(KEEP_W-1-i)*8 +: 8] = is_request ? obuf[out_byte_ptr + i]
-                                                                         : ibuf[out_byte_ptr + i];
-                                    k[KEEP_W-1-i] = 1'b1;
-                                end
-                            end
-                            out_tdata_r  <= d;
-                            out_tkeep_r  <= k;
-                            out_tlast_r  <= (out_byte_ptr + nb >= obuf_len);
-                            out_tvalid_r <= 1;
-                            out_byte_ptr <= out_byte_ptr + nb[CNT_W-1:0];
-                        end
-                    end else begin
-                        out_tvalid_r <= 0;
-                        state <= S_DONE;
-                    end
-                end
+                case (rt_ph)
+                    2'd1: if (tag_done) begin
+                              pk_cmd_push  <= 1'b1;
+                              pk_cmd_data  <= {tag_out, 384'd0};
+                              pk_cmd_len   <= 7'd16;
+                              obuf_wr      <= obuf_wr + TAG_BYTES;
+                              rtag_pending <= 1'b0;
+                              rt_ph        <= 2'd2;
+                          end
+                    2'd2: begin
+                              pk_cmd_flush <= 1'b1;
+                              rt_ph        <= 2'd3;
+                          end
+                    default: if (o_done) state <= S_DONE;
+                endcase
             end
 
             // =================================================================
             S_DONE: begin
-                out_tvalid_r <= 0;
+                out_run      <= 1'b0;
                 is_request   <= 0;
                 bmt_idx      <= '0;
+                cp_rd        <= 8'd1;
+                pk_cmd_clear <= 1'b1;
                 state        <= S_IDLE;
             end
 
@@ -989,6 +1288,7 @@ module pilot_switch_top #(
             endcase
         end
     end
+`undef HB
 
 // ---------------------------------------------------------------------------
 // Formal property attachment. Inert unless FORMAL is defined, which only
